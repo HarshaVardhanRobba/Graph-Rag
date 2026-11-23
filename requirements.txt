@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-multipart
+streamlit
+openai
+httpx
+feedparser
+pymupdf
+sqlalchemy
+psycopg[binary]
+alembic
+pgvector
+neo4j
+pydantic
+pydantic-settings[dotenv]
