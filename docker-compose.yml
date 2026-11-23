@@ -1,0 +1,151 @@
+
+services:
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: graph-rag-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init/01-enable-pgvector.sql:/docker-entrypoint-initdb.d/01-enable-pgvector.sql:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+    networks:
+      - graph-rag-network
+
+  neo4j:
+    image: neo4j:5.26
+    container_name: graph-rag-neo4j
+    restart: unless-stopped
+
+    environment:
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}"
+
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+
+    volumes:
+      - neo4j_data:/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+    networks:
+      - graph-rag-network
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+
+    container_name: graph-rag-backend
+
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    env_file:
+      - .env
+
+    # Override host-side values from .env with in-network service addresses.
+    environment:
+      PYTHONPATH: /app
+      PYTHONUNBUFFERED: "1"
+      POSTGRES_URL: ""
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      NEO4J_URI: bolt://neo4j:7687
+      # Must match the user in the neo4j service's NEO4J_AUTH.
+      NEO4J_USERNAME: neo4j
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+    networks:
+      - graph-rag-network
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+
+    container_name: graph-rag-frontend
+
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:8501:8501"
+
+    environment:
+      API_BASE_URL: http://backend:8000
+      PYTHONPATH: /app
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    networks:
+      - graph-rag-network
+
+
+volumes:
+  postgres_data:
+    name: graph-rag-postgres-data
+
+  neo4j_data:
+    name: graph-rag-neo4j-data
+
+networks:
+  graph-rag-network:
+    name: graph-rag-network
+    driver: bridge
