@@ -24,6 +24,7 @@ from backend.app.ingest.extractor import (
     estimate_cost,
     extract_chunk,
 )
+from backend.app.ingest.fetch_arxiv import load_papers
 from backend.app.settings import get_settings
 
 EXTRACTIONS_PATH = Path("data/extractions.jsonl")
@@ -58,6 +59,7 @@ def run_extraction(chunks: list[dict], cache: PostgresExtractionCache) -> None:
                     min_conf=settings.min_extract_conf,
                     fallback=fallback,
                     drop_ratio=settings.escalate_drop_ratio,
+                    paper_title=chunk.get("title", ""),
                 )
             except ExtractionError as exc:  # 1C.8.2: one bad chunk never stops the run
                 logger.error("%s: %s", chunk["chunk_id"], exc)
@@ -103,7 +105,10 @@ def main() -> None:
     )
 
     settings = get_settings()
-    chunks = load_chunks()
+    # Every chunk gets its paper's title: it is sent with the chunk and is part of the
+    # cache key (see extractor.cache_key).
+    titles = {paper["id"]: paper["title"] for paper in load_papers()}
+    chunks = [{**chunk, "title": titles.get(chunk["doc_id"], "")} for chunk in load_chunks()]
     if args.max_chunks is not None:
         chunks = chunks[: args.max_chunks]
 

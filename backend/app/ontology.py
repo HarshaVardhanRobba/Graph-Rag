@@ -12,7 +12,9 @@ from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, Field, StringConstraints
 
-ONTOLOGY_VERSION = "v1"
+# v2: added INTRODUCES (Paper -> Dataset); PaperLink.method renamed to target.
+# v3: tighter PROPOSES/INTRODUCES prompt rules; GENERIC_NAMES filter in cleaning.
+ONTOLOGY_VERSION = "v3"
 MIN_EXTRACT_CONF = 0.5
 
 # ---------------------------------------------------------------------------
@@ -28,7 +30,7 @@ NODE_TYPES: tuple[str, ...] = METADATA_NODE_TYPES + LLM_NODE_TYPES
 # ---------------------------------------------------------------------------
 # 1B.2 Relationship types: each has one fixed (source label, target label)
 # ---------------------------------------------------------------------------
-PaperLinkType = Literal["PROPOSES", "USES"]
+PaperLinkType = Literal["PROPOSES", "USES", "INTRODUCES"]
 EntityRelType = Literal["IMPROVES_ON", "EVALUATED_ON", "ADDRESSES", "FOR_TASK", "MEASURED_BY"]
 
 PAPER_LINKS: tuple[str, ...] = get_args(PaperLinkType)
@@ -38,6 +40,7 @@ REL_TYPES: dict[str, tuple[str, str]] = {
     "AUTHORED": ("Author", "Paper"),  # metadata
     "PROPOSES": ("Paper", "Method"),  # LLM
     "USES": ("Paper", "Method"),  # LLM
+    "INTRODUCES": ("Paper", "Dataset"),  # LLM: a dataset/benchmark the paper creates
     "IMPROVES_ON": ("Method", "Method"),  # LLM
     "EVALUATED_ON": ("Method", "Dataset"),  # LLM
     "ADDRESSES": ("Method", "Task"),  # LLM
@@ -66,8 +69,10 @@ class Relation(BaseModel):
 
 
 class PaperLink(BaseModel):
+    """A link from the current paper to an entity. The target's label comes from REL_TYPES."""
+
     type: PaperLinkType
-    method: Name
+    target: Name
     confidence: Confidence
 
 
@@ -133,13 +138,18 @@ EXTRACTION_SCHEMA: dict = {
                     "type": {
                         "type": "string",
                         "enum": list(PAPER_LINKS),
-                        "description": "PROPOSES: this paper introduces the method. "
-                        "USES: this paper uses a method it did not introduce.",
+                        "description": "PROPOSES: this paper introduces a new Method. "
+                        "USES: this paper uses an existing Method. "
+                        "INTRODUCES: this paper creates or releases a Dataset.",
                     },
-                    "method": {"type": "string", "description": "Exact name of a Method above."},
+                    "target": {
+                        "type": "string",
+                        "description": "Exact name of a Method (PROPOSES, USES) or "
+                        "Dataset (INTRODUCES) entity above.",
+                    },
                     "confidence": _CONFIDENCE,
                 },
-                "required": ["type", "method", "confidence"],
+                "required": ["type", "target", "confidence"],
                 "additionalProperties": False,
             },
         },
@@ -180,6 +190,29 @@ def entity_key(node_type: str, name: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # 1B.6 Cleaning rules
 # ---------------------------------------------------------------------------
+# Words the model returns as entity names even when the prompt forbids them. Stored in
+# normalized form (see normalize_name). A hard filter, because prompt rules alone leak.
+_FIELDS = {"nlp", "natural language processing", "machine learning", "deep learning", "ai"}
+GENERIC_NAMES: dict[str, frozenset[str]] = {
+    "Metric": frozenset(
+        {
+            "performance",
+            "results",
+            "state of the art",
+            "state of the art results",
+            "state of the art performance",
+            "sota",
+            "improvement",
+            "improvements",
+            "effectiveness",
+            "efficiency",
+            "quality",
+        }
+    ),
+    "Task": frozenset({"evaluation", "generation", "text generation", *_FIELDS}),
+    "Dataset": frozenset({"benchmark", "benchmarks", "dataset", "datasets", *_FIELDS}),
+}
+
 def clean_extraction(
     extraction: ChunkExtraction, min_conf: float = MIN_EXTRACT_CONF
 ) -> tuple[ChunkExtraction, Counter[str]]:
@@ -195,6 +228,9 @@ def clean_extraction(
         key = entity_key(entity.type, entity.name)
         if not key[1]:
             dropped["empty_name"] += 1
+            continue
+        if key[1] in GENERIC_NAMES.get(entity.type, frozenset()):
+            dropped["generic_name"] += 1  # relations pointing at it then become unknown
             continue
         if key in entities:
             dropped["duplicate"] += 1
@@ -241,11 +277,12 @@ def clean_extraction(
         if link.confidence < min_conf:
             dropped["low_confidence"] += 1
             continue
-        problem = endpoint_problem("Method", link.method)
+        target_label = REL_TYPES[link.type][1]  # Method for PROPOSES/USES, Dataset for INTRODUCES
+        problem = endpoint_problem(target_label, link.target)
         if problem:
-            dropped["paper_link_not_method" if problem == "wrong_type" else problem] += 1
+            dropped["paper_link_wrong_type" if problem == "wrong_type" else problem] += 1
             continue
-        key = (link.type, normalize_name(link.method))
+        key = (link.type, normalize_name(link.target))
         if key in seen_links:
             dropped["duplicate"] += 1
             continue

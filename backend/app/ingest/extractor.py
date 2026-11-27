@@ -45,32 +45,53 @@ def _build_system_prompt() -> str:
     relations = "\n".join(
         f"- {rel}: {REL_TYPES[rel][0]} -> {REL_TYPES[rel][1]}" for rel in ENTITY_RELS
     )
-    links = "\n".join(f"- {link}: this paper -> Method" for link in PAPER_LINKS)
+    links = "\n".join(f"- {link}: this paper -> {REL_TYPES[link][1]}" for link in PAPER_LINKS)
     return f"""You extract a knowledge graph from one chunk of a research paper abstract.
+You are given the paper's title and one chunk of its abstract.
 
 Entity types: {", ".join(LLM_NODE_TYPES)}.
-- Method: a model, algorithm, architecture or technique (e.g. "BERT", "Self-RAG", "BM25").
-- Dataset: a named dataset or benchmark (e.g. "Natural Questions", "PopQA").
-- Task: a problem being solved (e.g. "open-domain question answering").
-- Metric: an evaluation measure (e.g. "exact match", "F1", "faithfulness").
+- Method: a named model, algorithm, architecture or technique (e.g. "BERT", "Self-RAG", "BM25").
+- Dataset: a named dataset or benchmark (e.g. "Natural Questions", "PopQA", "TACRED").
+- Task: a specific problem being solved (e.g. "open-domain question answering",
+  "relation extraction").
+- Metric: a named evaluation measure (e.g. "exact match", "F1", "accuracy", "ROUGE-L").
 
 Relations between entities (direction is fixed, source -> target):
 {relations}
 
 Paper links (from the paper this chunk belongs to):
 {links}
-PROPOSES means this paper introduces the method. USES means it uses a method it did not introduce.
 
 Rules:
-1. Extract only what the text states. Do not use outside knowledge or guess.
-2. Use the shortest common name for each entity ("RAG", not "the RAG framework").
-3. Never use pronouns or phrases like "our method", "the proposed approach" or "this model".
-   If the paper's own method has no name, do not create an entity for it.
-4. Every relation source/target and paper-link method must exactly match an entity name you
-   listed.
-5. confidence (0-1) says how explicitly the text states the item: 0.9+ stated directly,
-   0.6-0.8 clearly implied, below 0.5 a guess.
-6. If the chunk contains nothing relevant, return empty lists."""
+1. Extract only what the title and chunk state. Do not use outside knowledge or guess.
+2. The paper's own new method is usually named in the title (e.g. "MMRAG-RFT"). When the
+   chunk says "our method", "we propose", "the proposed framework" or similar, it means that
+   method: use its name from the title. If neither the title nor the chunk names it, skip it.
+3. PROPOSES is only for the paper's own new method, usually the one named in the title.
+   Existing methods, baselines, and general approaches the paper studies, builds on or
+   compares against are USES. Example: a paper that benchmarks RAG systems USES RAG; it does
+   not propose it.
+4. INTRODUCES is only for a dataset or benchmark the text says this paper creates
+   ("we introduce / construct / release / establish X"). A dataset the paper only evaluates
+   on is an EVALUATED_ON target, never INTRODUCES. Well-known benchmarks such as TACRED,
+   WebQA or Natural Questions are never INTRODUCES unless the text says the paper built them.
+5. IMPROVES_ON only when the text explicitly says one named method outperforms or improves on
+   another named method. Direction: the better/newer method -> the baseline. Never use it
+   for "builds on", "extends" or "uses".
+6. A Metric must be a named measure. Never "performance", "results", "state-of-the-art",
+   "improvement" or "effectiveness".
+7. A Dataset must be a named dataset or benchmark, never a research field
+   ("Natural Language Processing").
+8. A Task must be a specific problem, never a whole field ("NLP", "machine learning") or a
+   vague word ("evaluation", "generation").
+9. Use the shortest common name for each entity ("RAG", not "the RAG framework"). When the
+   text gives an abbreviation, use it: "Retrieval-Augmented Generation Benchmark (RGB)"
+   becomes "RGB". Never use pronouns.
+10. Every relation source/target and paper-link target must exactly match an entity name
+    you listed.
+11. confidence (0-1) says how explicitly the text states the item: 0.9+ stated directly,
+    0.6-0.8 clearly implied, below 0.5 a guess.
+12. If the chunk contains nothing relevant, return empty lists."""
 
 
 SYSTEM_PROMPT = _build_system_prompt()
@@ -79,8 +100,13 @@ SYSTEM_PROMPT = _build_system_prompt()
 PROMPT_OVERHEAD_TOKENS = (len(SYSTEM_PROMPT) + len(json.dumps(EXTRACTION_SCHEMA))) // 4 + 50
 
 
-def build_user_message(chunk_text: str, error_hint: str | None = None) -> str:
-    message = f"Chunk text:\n\n{chunk_text}"
+def build_user_message(
+    chunk_text: str, error_hint: str | None = None, paper_title: str = ""
+) -> str:
+    # The title gives every chunk (not only chunk 0) the paper's context, so "our method"
+    # in chunk 1+ can be resolved to the method named in the title.
+    message = f"Paper title: {paper_title}\n\n" if paper_title else ""
+    message += f"Chunk text:\n\n{chunk_text}"
     if error_hint:
         message += (
             "\n\nYour previous answer was rejected with this error:\n"
@@ -93,9 +119,13 @@ def build_user_message(chunk_text: str, error_hint: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 # 1C.2 Cache
 # ---------------------------------------------------------------------------
-def cache_key(chunk_text: str, model: str) -> str:
-    """SHA-256 of ontology version | model | chunk text (1C.2.1)."""
-    raw = f"{ONTOLOGY_VERSION}|{model}|{chunk_text}"
+def cache_key(chunk_text: str, model: str, paper_title: str = "") -> str:
+    """SHA-256 of ontology version | model | paper title | chunk text (1C.2.1).
+
+    The title is part of the model's input, so it is part of the key: the same text under
+    a different paper can produce a different extraction.
+    """
+    raw = f"{ONTOLOGY_VERSION}|{model}|{paper_title}|{chunk_text}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -200,14 +230,15 @@ def _item_count(extraction: ChunkExtraction) -> int:
 
 
 def _extract_with(
-    chunk_text: str, client: OpenAI, model: ModelConfig, min_conf: float
+    chunk_text: str, client: OpenAI, model: ModelConfig, min_conf: float, paper_title: str = ""
 ) -> tuple[ChunkExtraction, Counter[str], int]:
     """Up to 1 + MAX_RETRIES attempts. Returns (cleaned, drop reasons, raw item count)."""
     error_hint: str | None = None
     last_error: Exception | None = None
     for attempt in range(1 + MAX_RETRIES):
         try:
-            arguments = call_model(client, model, build_user_message(chunk_text, error_hint))
+            message = build_user_message(chunk_text, error_hint, paper_title)
+            arguments = call_model(client, model, message)
             raw = ChunkExtraction.model_validate_json(arguments)  # 1C.5.1
         except (ValidationError, MissingToolCallError) as exc:  # 1C.5.2
             last_error = exc
@@ -257,10 +288,11 @@ def extract_chunk(
     min_conf: float,
     fallback: ModelConfig | None = None,
     drop_ratio: float = 0.5,
+    paper_title: str = "",
 ) -> ExtractionResult:
     # The key uses the primary model: it means "this chunk under this extraction setup".
     # The cache row's `model` column records which model actually produced the result.
-    key = cache_key(chunk_text, model.name)
+    key = cache_key(chunk_text, model.name, paper_title)
 
     cached = cache.get(key)  # 1C.2.2
     if cached is not None:
@@ -268,7 +300,9 @@ def extract_chunk(
 
     primary: ChunkExtraction | None = None
     try:
-        primary, dropped, raw_count = _extract_with(chunk_text, client, model, min_conf)
+        primary, dropped, raw_count = _extract_with(
+            chunk_text, client, model, min_conf, paper_title
+        )
         if fallback is None or not is_difficult(dropped, raw_count, drop_ratio):
             cache.put(key, model.name, primary)  # 1C.7.1: only after validation + cleaning
             return ExtractionResult(primary)
@@ -279,7 +313,7 @@ def extract_chunk(
         logger.info("escalating to %s: %s failed every attempt", fallback.name, model.name)
 
     try:
-        strong, _, _ = _extract_with(chunk_text, client, fallback, min_conf)
+        strong, _, _ = _extract_with(chunk_text, client, fallback, min_conf, paper_title)
     except ExtractionError:
         if primary is None:
             raise  # both models failed
@@ -304,11 +338,14 @@ def estimate_cost(
     price_in_per_mtok: float | None,
     price_out_per_mtok: float | None,
 ) -> dict:
-    keys = {cache_key(chunk["text"], model): chunk for chunk in chunks}
+    # Chunks may carry a "title" (the loader adds it): it is part of the key and the input.
+    keys = {cache_key(c["text"], model, c.get("title", "")): c for c in chunks}
     cached = cache.existing_keys(list(keys))
     todo = [chunk for key, chunk in keys.items() if key not in cached]  # 1C.1.2
 
-    input_tokens = sum(len(c["text"]) // 4 + PROMPT_OVERHEAD_TOKENS for c in todo)
+    input_tokens = sum(
+        (len(c["text"]) + len(c.get("title", ""))) // 4 + PROMPT_OVERHEAD_TOKENS for c in todo
+    )
     output_tokens = OUTPUT_TOKENS_PER_CHUNK * len(todo)
 
     estimate = {

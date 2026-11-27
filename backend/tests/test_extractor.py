@@ -24,7 +24,7 @@ VALID = {
     "relations": [
         {"type": "IMPROVES_ON", "source": "Self-RAG", "target": "RAG", "confidence": 0.9}
     ],
-    "paper_links": [{"type": "PROPOSES", "method": "Self-RAG", "confidence": 0.95}],
+    "paper_links": [{"type": "PROPOSES", "target": "Self-RAG", "confidence": 0.95}],
 }
 INVALID = {"entities": [{"type": "Paper", "name": "x", "confidence": 0.9}]}  # Paper not allowed
 # 6 items, 5 of them dropped by cleaning (unknown endpoints): a confused answer.
@@ -34,9 +34,7 @@ MESSY = {
         {"type": "IMPROVES_ON", "source": "A", "target": name, "confidence": 0.9}
         for name in ("B", "C", "D")
     ],
-    "paper_links": [
-        {"type": "USES", "method": name, "confidence": 0.9} for name in ("E", "F")
-    ],
+    "paper_links": [{"type": "USES", "target": name, "confidence": 0.9} for name in ("E", "F")],
 }
 
 CHEAP = ModelConfig("cheap")
@@ -88,6 +86,7 @@ def test_cache_key_changes_with_model_text_and_version(monkeypatch):
     assert base == cache_key("text", "m")
     assert base != cache_key("text", "other-model")
     assert base != cache_key("other text", "m")
+    assert base != cache_key("text", "m", paper_title="Some Paper")
     monkeypatch.setattr(extractor, "ONTOLOGY_VERSION", "v999")
     assert base != cache_key("text", "m")
 
@@ -185,3 +184,18 @@ def test_is_difficult_ignores_small_answers_and_duplicates():
     assert not is_difficult(Counter(unknown_endpoint=3), raw_count=3, drop_ratio=0.5)
     assert not is_difficult(Counter(duplicate=4), raw_count=5, drop_ratio=0.5)
     assert is_difficult(Counter(unknown_endpoint=3), raw_count=4, drop_ratio=0.5)
+
+
+def test_paper_title_is_sent_with_every_chunk():
+    client, cache = FakeClient([VALID]), FakeCache()
+    extract_chunk(
+        "Our method beats RAG.",
+        client=client,
+        cache=cache,
+        model=CHEAP,
+        min_conf=0.5,
+        paper_title="Self-RAG: Learning to Retrieve",
+    )
+    user_message = client.requests[0]["messages"][1]["content"]
+    assert user_message.startswith("Paper title: Self-RAG: Learning to Retrieve")
+    assert "Our method beats RAG." in user_message

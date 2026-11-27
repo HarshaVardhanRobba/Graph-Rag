@@ -67,9 +67,11 @@ def test_clean_extraction_keeps_only_valid_items():
             Relation(type="IMPROVES_ON", source="RAG", target="rag", confidence=0.9),
         ],
         paper_links=[
-            PaperLink(type="PROPOSES", method="Self-RAG", confidence=0.95),  # valid
-            PaperLink(type="USES", method="PopQA", confidence=0.9),  # 6.5 not a Method
-            PaperLink(type="USES", method="BM25", confidence=0.9),  # unknown endpoint
+            PaperLink(type="PROPOSES", target="Self-RAG", confidence=0.95),  # valid
+            PaperLink(type="INTRODUCES", target="PopQA", confidence=0.9),  # valid: a Dataset
+            PaperLink(type="USES", target="PopQA", confidence=0.9),  # 6.5 not a Method
+            PaperLink(type="INTRODUCES", target="RAG", confidence=0.9),  # 6.5 not a Dataset
+            PaperLink(type="USES", target="BM25", confidence=0.9),  # unknown endpoint
         ],
     )
 
@@ -78,15 +80,42 @@ def test_clean_extraction_keeps_only_valid_items():
     assert [(r.type, r.source, r.target) for r in cleaned.relations] == [
         ("IMPROVES_ON", "Self-RAG", "RAG")
     ]
-    assert [(p.type, p.method) for p in cleaned.paper_links] == [("PROPOSES", "Self-RAG")]
+    assert [(p.type, p.target) for p in cleaned.paper_links] == [
+        ("PROPOSES", "Self-RAG"),
+        ("INTRODUCES", "PopQA"),
+    ]
     assert {e.name for e in cleaned.entities} == {"Self-RAG", "RAG", "PopQA"}
     assert dropped == Counter(
         low_confidence=2,
         wrong_type=1,
         unknown_endpoint=3,
         self_loop=1,
-        paper_link_not_method=1,
+        paper_link_wrong_type=2,
     )
+
+
+def test_generic_names_are_dropped_with_their_relations():
+    raw = ChunkExtraction(
+        entities=[
+            Entity(type="Method", name="ETRAG", confidence=0.9),
+            Entity(type="Metric", name="State-of-the-art results", confidence=0.9),
+            Entity(type="Dataset", name="Natural Language Processing", confidence=0.9),
+            Entity(type="Metric", name="F1", confidence=0.9),
+        ],
+        relations=[
+            Relation(
+                type="MEASURED_BY",
+                source="ETRAG",
+                target="state-of-the-art results",
+                confidence=0.9,
+            ),
+            Relation(type="MEASURED_BY", source="ETRAG", target="F1", confidence=0.9),
+        ],
+    )
+    cleaned, dropped = clean_extraction(raw)
+    assert {e.name for e in cleaned.entities} == {"ETRAG", "F1"}
+    assert [(r.source, r.target) for r in cleaned.relations] == [("ETRAG", "F1")]
+    assert dropped == Counter(generic_name=2, unknown_endpoint=1)
 
 
 def test_every_node_type_has_a_constraint():
