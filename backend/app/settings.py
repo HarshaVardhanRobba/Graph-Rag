@@ -68,12 +68,12 @@ class Settings(BaseSettings):
     postgres_port: int = 5432
     postgres_db: str = "graph_rag"
     postgres_user: str = "postgres"
-    postgres_password: str = "graph_rag_password"
+    postgres_password: str = ""
 
     # Neo4j
     neo4j_uri: str = "bolt://127.0.0.1:7687"
     neo4j_username: str = "neo4j"
-    neo4j_password: str = "NEO4J_Graph_rag_PASSWORD"
+    neo4j_password: str = ""
     neo4j_database: str = "neo4j"
 
     @model_validator(mode="after")
