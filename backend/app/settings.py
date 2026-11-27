@@ -46,8 +46,17 @@ class Settings(BaseSettings):
     extract_fallback_max_tokens: int = 4000
     escalate_drop_ratio: float = 0.5
 
+    # Entity resolution (Part 1D)
+    # similarity >= resolve_threshold: merge; resolve_grey_low <= similarity < threshold: ask
+    # resolve_model (unset = never merge in the grey zone); below resolve_grey_low: separate.
+    resolve_model: str | None = None
+    resolve_grey_low: float = 0.80
+    resolve_max_tokens: int = 2000
+    # 0.95, not the spec's 0.90: on the first corpus every 0.90-0.92 auto-merge was wrong
+    # ("unsupervised fine-tuning" -> "supervised fine-tuning"). Those pairs now go to the judge.
+    resolve_threshold: float = 0.95
+
     # Pipeline knobs
-    resolve_threshold: float = 0.90
     arxiv_query: str = "retrieval augmented generation"
     arxiv_max_results: int = 25
 
