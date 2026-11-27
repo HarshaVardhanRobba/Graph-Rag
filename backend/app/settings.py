@@ -37,7 +37,8 @@ class Settings(BaseSettings):
 
     # Pipeline knobs
     resolve_threshold: float = 0.90
-    arxiv_query: str = "cat:cs.CL AND abs:retrieval"
+    arxiv_query: str = "retrieval augmented generation"
+    arxiv_max_results: int = 25
 
     # PostgreSQL: either a full URL, or the parts below to build one
     postgres_url: str | None = None

@@ -19,6 +19,7 @@ htmlcov/
 # IDE
 .vscode/
 .idea/
+data/*.jsonl
 
 # Operating system
 .DS_Store
