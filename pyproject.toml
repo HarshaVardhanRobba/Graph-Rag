@@ -6,6 +6,7 @@ description = "Research-focused Graph RAG platform for multi-agent systems"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "alembic>=1.20.1",
+    "arxiv>=4.1.0",
     "fastapi>=0.165.0",
     "feedparser>=6.0.14",
     "httpx>=0.28.1",
