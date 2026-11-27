@@ -32,8 +32,19 @@ class Settings(BaseSettings):
 
     # OpenAI models (router / extractor use GPT-4o-mini, answers use GPT-4o-mini)
     router_model: str = "gpt-4o-mini"
-    extract_model: str = "gpt-4o"
+    extract_model: str = "gpt-4o-mini"
     answer_model: str = "gpt-4o-mini"
+
+    # Extraction (Part 1C)
+    min_extract_conf: float = 0.5
+    extract_max_tokens: int = 1500
+    extract_price_in_per_mtok: float | None = None
+    extract_price_out_per_mtok: float | None = None
+
+    # Escalation: hard chunks go to a stronger model (unset = no escalation)
+    extract_fallback_model: str | None = None
+    extract_fallback_max_tokens: int = 4000
+    escalate_drop_ratio: float = 0.5
 
     # Pipeline knobs
     resolve_threshold: float = 0.90
