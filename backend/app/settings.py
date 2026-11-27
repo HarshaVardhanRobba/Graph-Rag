@@ -53,14 +53,16 @@ class Settings(BaseSettings):
 
     # PostgreSQL: either a full URL, or the parts below to build one
     postgres_url: str | None = None
-    postgres_host: str = "localhost"
+    # 127.0.0.1, not localhost: on Windows "localhost" tries IPv6 ::1 first and hangs,
+    # because Docker publishes the ports on IPv4 only.
+    postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
     postgres_db: str = "graph_rag"
     postgres_user: str = "postgres"
     postgres_password: str = "graph_rag_password"
 
     # Neo4j
-    neo4j_uri: str = "bolt://localhost:7687"
+    neo4j_uri: str = "bolt://127.0.0.1:7687"
     neo4j_username: str = "neo4j"
     neo4j_password: str = "NEO4J_Graph_rag_PASSWORD"
     neo4j_database: str = "neo4j"
