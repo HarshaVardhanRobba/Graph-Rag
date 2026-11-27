@@ -1,30 +1,44 @@
 """Ingestion loader.
 
-For now it covers Part 1C: a cost estimate (--dry-run) and the extraction run.
-Parts 1D (resolve) and 1E (load Neo4j + Postgres) will be added to this file.
+Covers Part 1C (cost estimate with --dry-run, then the extraction run) and Part 1D
+(--resolve: entity resolution over every cached extraction). Part 1E (load Neo4j +
+Postgres) will be added to this file.
 
 Usage (from the project root, with Docker's postgres running):
     uv run python -m backend.app.ingest.loader --dry-run
     uv run python -m backend.app.ingest.loader --max-chunks 5
+    uv run python -m backend.app.ingest.loader --resolve
 """
 
 import argparse
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 
 from openai import OpenAI
 from sqlalchemy import create_engine
 
+from backend.app.embeddings import embed_texts
 from backend.app.ingest.chunking import load_chunks
 from backend.app.ingest.extractor import (
     ExtractionError,
     ModelConfig,
     PostgresExtractionCache,
+    cache_key,
     estimate_cost,
     extract_chunk,
 )
 from backend.app.ingest.fetch_arxiv import load_papers
+from backend.app.ingest.resolve import (
+    MERGES_PATH,
+    LLMJudge,
+    aliases_for,
+    collect_mentions,
+    resolve_mentions,
+    write_merges,
+)
+from backend.app.ontology import ChunkExtraction
 from backend.app.settings import get_settings
 
 EXTRACTIONS_PATH = Path("data/extractions.jsonl")
@@ -92,10 +106,61 @@ def run_extraction(chunks: list[dict], cache: PostgresExtractionCache) -> None:
         print("failed chunks:", ", ".join(failed))
 
 
+def load_cached_extractions(
+    chunks: list[dict], cache: PostgresExtractionCache, model: str
+) -> dict[str, ChunkExtraction]:
+    """chunk_id -> extraction, read from the cache only (no API calls). Chunks that failed
+    or were never extracted are simply missing, so they add no mentions (1D.1.3)."""
+    found: dict[str, ChunkExtraction] = {}
+    for chunk in chunks:
+        extraction = cache.get(cache_key(chunk["text"], model, chunk.get("title", "")))
+        if extraction is not None:
+            found[chunk["chunk_id"]] = extraction
+    return found
+
+
+def run_resolution(chunks: list[dict], cache: PostgresExtractionCache) -> None:
+    settings = get_settings()
+    client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
+
+    extractions = load_cached_extractions(chunks, cache, settings.extract_model)
+    print(f"extractions: {len(extractions)}/{len(chunks)} chunks found in cache")
+    mentions = collect_mentions(extractions.values())
+
+    judge = (
+        LLMJudge(client, settings.resolve_model, settings.resolve_max_tokens)
+        if settings.resolve_model
+        else None
+    )
+    resolution = resolve_mentions(
+        mentions,
+        embed=lambda texts: embed_texts(client, texts, settings.openai_embedding_model),
+        threshold=settings.resolve_threshold,
+        grey_low=settings.resolve_grey_low,
+        judge=judge,
+    )
+    write_merges(resolution.merges)
+
+    reasons = Counter(merge.reason for merge in resolution.merges)
+    print(
+        f"resolved {len(mentions)} raw names -> {resolution.entity_count} entities, "
+        f"{len(resolution.merges)} merges {dict(reasons)} -> {MERGES_PATH}"
+    )
+    print(
+        f"judge ({settings.resolve_model or 'off'}): {resolution.judge_calls} grey-zone pairs, "
+        f"{resolution.judge_errors} errors"
+    )
+    if resolution.judge_errors:
+        print("warning: failed judgements count as 'different'; check the log with -v")
+    for (node_type, canonical), names in sorted(aliases_for(resolution).items()):
+        print(f"  {node_type}: {canonical}  <=  {', '.join(names)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ingestion loader.")
     parser.add_argument("--dry-run", action="store_true", help="print the cost estimate only")
     parser.add_argument("--max-chunks", type=int, default=None, help="only the first N chunks")
+    parser.add_argument("--resolve", action="store_true", help="run entity resolution (1D)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -139,6 +204,9 @@ def main() -> None:
 
         if not settings.openai_api_key:
             raise SystemExit("OPENAI_API_KEY is empty in .env")
+        if args.resolve:
+            run_resolution(chunks, cache)
+            return
         run_extraction(chunks, cache)
     finally:
         engine.dispose()
