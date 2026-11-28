@@ -17,12 +17,24 @@ def dot(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
-def embed_texts(client: OpenAI, texts: list[str], model: str) -> list[list[float]]:
-    """Embed texts in batches. Returns unit-length vectors in the same order as `texts`."""
+def embed_texts(
+    client: OpenAI, texts: list[str], model: str, dimensions: int | None = None
+) -> list[list[float]]:
+    """Embed texts in batches. Returns unit-length vectors in the same order as `texts`.
+
+    `dimensions` asks text-embedding-3 models for shorter vectors (text-embedding-3-large
+    returns 3072 by default); it must match the vector(N) columns in Postgres.
+    """
+    optional = {} if dimensions is None else {"dimensions": dimensions}
     vectors: list[list[float]] = []
     for start in range(0, len(texts), BATCH_SIZE):
         batch = texts[start : start + BATCH_SIZE]
-        response = client.embeddings.create(model=model, input=batch)
+        response = client.embeddings.create(model=model, input=batch, **optional)
         ordered = sorted(response.data, key=lambda item: item.index)
-        vectors.extend(unit(item.embedding) for item in ordered)
+        for item in ordered:
+            if dimensions is not None and len(item.embedding) != dimensions:
+                raise ValueError(
+                    f"{model} returned {len(item.embedding)} dimensions, expected {dimensions}"
+                )
+            vectors.append(unit(item.embedding))
     return vectors
