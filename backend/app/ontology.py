@@ -213,6 +213,7 @@ GENERIC_NAMES: dict[str, frozenset[str]] = {
     "Dataset": frozenset({"benchmark", "benchmarks", "dataset", "datasets", *_FIELDS}),
 }
 
+
 def clean_extraction(
     extraction: ChunkExtraction, min_conf: float = MIN_EXTRACT_CONF
 ) -> tuple[ChunkExtraction, Counter[str]]:
@@ -301,12 +302,10 @@ def clean_extraction(
 def constraint_statements() -> list[str]:
     """One uniqueness constraint per node type, plus Chunk.chunk_id. Safe to re-run."""
     statements = [
-        f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS "
-        f"FOR (n:{label}) REQUIRE n.id IS UNIQUE"
+        f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE"
         for label in NODE_TYPES
     ]
     statements.append(
-        "CREATE CONSTRAINT chunk_chunk_id IF NOT EXISTS "
-        "FOR (c:Chunk) REQUIRE c.chunk_id IS UNIQUE"
+        "CREATE CONSTRAINT chunk_chunk_id IF NOT EXISTS FOR (c:Chunk) REQUIRE c.chunk_id IS UNIQUE"
     )
     return statements

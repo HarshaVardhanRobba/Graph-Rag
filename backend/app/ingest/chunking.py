@@ -5,8 +5,8 @@ import re
 from pathlib import Path
 
 CHUNKS_PATH = Path("data/chunks.jsonl")
-MAX_CHARS = 1000       # most abstracts -> 1-2 chunks
-OVERLAP_CHARS = 150    # roughly one sentence carried into the next chunk
+MAX_CHARS = 1000  # most abstracts -> 1-2 chunks
+OVERLAP_CHARS = 150  # roughly one sentence carried into the next chunk
 MAX_HEADER_AUTHORS = 10
 
 # Split after . ! or ? when followed by whitespace and an uppercase letter or digit.

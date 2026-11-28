@@ -26,9 +26,9 @@ def paper_id(raw_id: str) -> str:
     "2401.12345v2"                      -> "2401.12345"
     "cs/0112017v1"                      -> "cs_0112017"
     """
-    short = raw_id.rsplit("/abs/", 1)[-1]   # drop the URL prefix if present
-    short = _VERSION_SUFFIX.sub("", short)   # drop the version: same paper, any version
-    return short.replace("/", "_")           # old-style ids contain a slash
+    short = raw_id.rsplit("/abs/", 1)[-1]  # drop the URL prefix if present
+    short = _VERSION_SUFFIX.sub("", short)  # drop the version: same paper, any version
+    return short.replace("/", "_")  # old-style ids contain a slash
 
 
 def clean_text(text: str) -> str:
@@ -89,8 +89,7 @@ def main() -> None:
     print(f"saved {len(chunks)} chunks to {CHUNKS_PATH}")
     if len(papers) < args.max_results:
         print(
-            "note: arXiv returned fewer papers than requested "
-            f"({len(papers)}/{args.max_results})"
+            f"note: arXiv returned fewer papers than requested ({len(papers)}/{args.max_results})"
         )
 
 
