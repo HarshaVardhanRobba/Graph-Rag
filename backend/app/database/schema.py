@@ -1,3 +1,4 @@
+from sqlalchemy import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 
@@ -17,9 +18,13 @@ def _schema_statements(embedding_dim: int) -> list[str]:
         )
         """,
         "CREATE INDEX IF NOT EXISTS chunks_paper_id_idx ON chunks (paper_id)",
+        # 1E.4.1: entity keys like "Method:self rag" the chunk mentions. ALTER, not part of
+        # CREATE TABLE, so databases created before this column existed get it too.
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS entity_ids TEXT[] NOT NULL DEFAULT '{}'",
         """
         CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw
             ON chunks USING hnsw (embedding vector_cosine_ops)
+            WITH (m = 16, ef_construction = 64)
         """,
         # One row per canonical graph node, embedded as "{label}: {name}".
         f"""
@@ -35,6 +40,7 @@ def _schema_statements(embedding_dim: int) -> list[str]:
         """
         CREATE INDEX IF NOT EXISTS entity_vectors_embedding_hnsw
             ON entity_vectors USING hnsw (embedding vector_cosine_ops)
+            WITH (m = 16, ef_construction = 64)
         """,
         # Key = hash(ontology_version, model, text).
         """
@@ -68,3 +74,10 @@ async def ensure_schema(engine: AsyncEngine, embedding_dim: int) -> None:
     async with engine.begin() as conn:
         for statement in _schema_statements(embedding_dim):
             await conn.exec_driver_sql(statement)
+
+
+def ensure_schema_sync(engine: Engine, embedding_dim: int) -> None:
+    """Same as ensure_schema, for the synchronous ingestion CLI."""
+    with engine.begin() as conn:
+        for statement in _schema_statements(embedding_dim):
+            conn.exec_driver_sql(statement)
