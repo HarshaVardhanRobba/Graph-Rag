@@ -17,12 +17,14 @@ from dataclasses import dataclass, field
 
 from openai import OpenAI
 
+from backend.app.query.graph_search import GraphResult
 from backend.app.query.router import chitchat_answer, route_question
 from backend.app.settings import Settings, get_settings
 
 QuestionEmbedder = Callable[[str], list[float]]  # question -> unit vector (2B.1)
 VectorRetriever = Callable[[list[float]], list[dict]]  # question vector -> passages (2B)
-GraphRetriever = Callable[[str], list[dict]]  # question -> facts (2C)
+# question, lazy question vector (None if no embedder) -> facts and the template used (2C)
+GraphRetriever = Callable[[str, Callable[[], list[float]] | None], GraphResult]
 Generator = Callable[[str, list[dict], list[dict]], str]  # question, facts, passages (2D/2E)
 
 NOTHING_FOUND = "I could not find anything relevant in the indexed papers."
@@ -37,6 +39,7 @@ class AnswerResult:
     route_error: str | None = None
     ran_vector: bool = False
     ran_graph: bool = False
+    graph: GraphResult | None = None  # template, links and fallback reason, for 2F
     vector_fallback: bool = False  # 2A.5.5: graph route found nothing, vector ran too
     facts: list[dict] = field(default_factory=list)
     passages: list[dict] = field(default_factory=list)
@@ -110,9 +113,24 @@ def graphrag_answer(
     # 2A.5.2-4: which retrieval paths run
     if result.route in ("graph", "both") and graph_retrieve is not None:
         step = time.perf_counter()
-        result.facts = graph_retrieve(question)
+        result.graph = graph_retrieve(
+            question, question_vector if embed_question is not None else None
+        )
+        result.facts = result.graph.facts
         result.ran_graph = True
         result.latency_ms["graph"] = _ms(step)
+        if verbose:  # 2C.9.1
+            links = ", ".join(
+                f"{link.mention!r}->{link.label}:{link.node_id} ({link.how} {link.score:.2f})"
+                for link in result.graph.links
+            )
+            reason = (
+                f" fallback={result.graph.fallback_reason}" if result.graph.fallback_reason else ""
+            )
+            print(
+                f"graph template={result.graph.template} planned={result.graph.planned}"
+                f"{reason} links=[{links}] facts={len(result.facts)}"
+            )
 
     run_vector = result.route in ("vector", "both")
     if result.route == "graph" and not result.facts:  # 2A.5.5 safety net

@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     pg_ef_search: int = 100  # HNSW candidates inspected per query; kept >= top_k
     vector_min_score: float | None = None  # optional cosine cutoff; unset = always top_k
 
+    # Graph retrieval (Part 2C)
+    planner_model: str | None = None  # unset = router_model
+    planner_max_tokens: int = 300
+    graph_hops: int = 2  # default hops; always clamped to 1-3
+    entity_link_min_score: float = 0.6  # 2C.2.3; the fallback uses 0.8 x this
+    path_limit: int = 200  # 2C.4.2: paths examined per query
+    fact_limit: int = 60  # 2C.4.2: facts returned to the model
+
     # Extraction (Part 1C)
     min_extract_conf: float = 0.5
     extract_max_tokens: int = 1500
