@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     extract_model: str = "gpt-4o-mini"
     answer_model: str = "gpt-4o-mini"
 
+    # Routing (Part 2A): below router_min_confidence the route becomes "both"
+    router_min_confidence: float = 0.6
+    router_max_tokens: int = 100
+    chitchat_max_tokens: int = 200
+
     # Extraction (Part 1C)
     min_extract_conf: float = 0.5
     extract_max_tokens: int = 1500
