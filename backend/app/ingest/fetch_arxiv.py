@@ -42,6 +42,7 @@ def result_to_paper(result: arxiv.Result) -> dict:
         "authors": [author.name for author in result.authors],
         "abstract": clean_text(result.summary),
         "date": result.published.date().isoformat(),
+        "category": result.primary_category,  # e.g. "cs.CL"; used by the Paper node (1E)
     }
 
 
