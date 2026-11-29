@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from openai import OpenAI
 
+from backend.app.query.answer import GeneratedAnswer
 from backend.app.query.graph_search import GraphResult
 from backend.app.query.router import chitchat_answer, route_question
 from backend.app.settings import Settings, get_settings
@@ -25,7 +26,8 @@ QuestionEmbedder = Callable[[str], list[float]]  # question -> unit vector (2B.1
 VectorRetriever = Callable[[list[float]], list[dict]]  # question vector -> passages (2B)
 # question, lazy question vector (None if no embedder) -> facts and the template used (2C)
 GraphRetriever = Callable[[str, Callable[[], list[float]] | None], GraphResult]
-Generator = Callable[[str, list[dict], list[dict]], str]  # question, facts, passages (2D/2E)
+# question, facts, passages -> cited, verified answer (2D/2E, answer.py)
+Generator = Callable[[str, list[dict], list[dict]], GeneratedAnswer]
 
 NOTHING_FOUND = "I could not find anything relevant in the indexed papers."
 
@@ -44,6 +46,10 @@ class AnswerResult:
     facts: list[dict] = field(default_factory=list)
     passages: list[dict] = field(default_factory=list)
     embed_calls: int = 0  # 2B.1.5: should never exceed 1
+    citations_ok: bool | None = None  # 2E: None when no answer was generated
+    cited_ids: list[str] = field(default_factory=list)
+    repaired: bool = False  # 2E.3: a second answer call was needed
+    context_passages: list[dict] = field(default_factory=list)  # what the model saw
     latency_ms: dict[str, int] = field(default_factory=dict)  # per step, for the 2F log
 
 
@@ -152,7 +158,16 @@ def graphrag_answer(
     if generate is None:
         raise NotImplementedError("answer generation (2D/2E) is not built yet")
     step = time.perf_counter()
-    result.answer = generate(question, result.facts, result.passages)
+    generated = generate(question, result.facts, result.passages)
+    result.answer = generated.text
+    result.citations_ok = generated.citations_ok
+    result.cited_ids = generated.cited_ids
+    result.repaired = generated.repaired
+    if generated.context is not None:
+        result.context_passages = generated.context.passages
+    if verbose:
+        flag = "" if generated.citations_ok else " (citation warning)"
+        print(f"answer: {len(generated.cited_ids)} citations, repaired={generated.repaired}{flag}")
     result.latency_ms["generate"] = _ms(step)
     result.latency_ms["total"] = _ms(started)
     return result

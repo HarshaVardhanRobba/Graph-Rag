@@ -388,7 +388,8 @@ class GraphSearch:
         planner_model: str,
         planner_max_tokens: int,
         embed: Callable[[list[str]], list[list[float]]],
-        link_min_score: float = 0.6,
+        link_min_score: float = 0.9,
+        fallback_min_score: float = 0.48,
         hops: int = 2,
         path_limit: int = 200,
         fact_limit: int = 60,
@@ -400,6 +401,7 @@ class GraphSearch:
         self.planner_max_tokens = planner_max_tokens
         self.linker = Linker(store, embed, link_min_score)
         self.link_min_score = link_min_score
+        self.fallback_min_score = fallback_min_score
         self.hops = clamp_hops(hops)
         self.path_limit = path_limit
         self.fact_limit = fact_limit
@@ -461,7 +463,7 @@ class GraphSearch:
         k = min(3, self.top_k)
         labels = [*LLM_NODE_TYPES, "Paper"]  # 2C.5.5: papers can be starting points
         hits = self.store.nearest(question_vector(), labels, k)
-        cutoff = 0.8 * self.link_min_score  # 2C.5.3: looser than linking
+        cutoff = self.fallback_min_score  # 2C.5.3: looser than linking
         facts: list[dict] = []
         for hit in hits:
             if hit["score"] < cutoff:

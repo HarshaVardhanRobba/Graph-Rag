@@ -50,9 +50,22 @@ class Settings(BaseSettings):
     planner_model: str | None = None  # unset = router_model
     planner_max_tokens: int = 300
     graph_hops: int = 2  # default hops; always clamped to 1-3
-    entity_link_min_score: float = 0.6  # 2C.2.3; the fallback uses 0.8 x this
+    # 2C.2.3. 0.9, not the spec's 0.6: measured, 'Self-RAG' (not in the graph) linked to
+    # RAG at 0.88. Exact names and 1D aliases are tried first, so this only gates guesses.
+    entity_link_min_score: float = 0.90
+    # 2C.5.3: question-to-entity similarity runs lower than name-to-name, so the fallback
+    # keeps its own cutoff (the spec's 0.8 x 0.6).
+    fallback_min_score: float = 0.48
     path_limit: int = 200  # 2C.4.2: paths examined per query
     fact_limit: int = 60  # 2C.4.2: facts returned to the model
+
+    # Context and answer (Parts 2D, 2E)
+    # 2D.2: extra passages fetched for graph-fact evidence. 10, not 6: at 6 a fact's real
+    # evidence was cut and the model cited a neighbouring chunk for it instead.
+    max_fact_chunks: int = 10
+    fact_evidence_shown: int = 3  # 2D.1: evidence ids considered per fact
+    answer_max_tokens: int = 900
+    answer_temperature: float | None = 0.0  # None for models that reject temperature
 
     # Extraction (Part 1C)
     min_extract_conf: float = 0.5

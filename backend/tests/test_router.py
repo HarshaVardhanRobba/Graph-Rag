@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.app.query import router
+from backend.app.query.answer import GeneratedAnswer
 from backend.app.query.graph_search import GraphResult
 from backend.app.query.graphrag import NOTHING_FOUND, graphrag_answer
 from backend.app.query.router import CHITCHAT_FALLBACK, chitchat_answer, route_question
@@ -117,7 +118,7 @@ PASSAGES = [{"chunk_id": "2401.00001:0"}]
 def answer(route_payload, *, facts=FACTS, passages=PASSAGES, extra=()):
     client = FakeClient(route_payload, *extra)
     vector, graph = Spy(passages), Spy(GraphResult(facts=facts, template="t"))
-    generate = Spy("generated answer")
+    generate = Spy(GeneratedAnswer("generated answer", True, ["2401.00001:0"]))
     embed = Spy([0.1, 0.2])
     result = graphrag_answer(
         "q",

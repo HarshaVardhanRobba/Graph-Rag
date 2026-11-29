@@ -60,6 +60,31 @@ def find_top_chunks(
     return passages
 
 
+FETCH_CHUNKS_SQL = text(
+    "SELECT chunk_id, paper_id, text, entity_ids FROM chunks WHERE chunk_id = ANY(:ids)"
+)
+
+
+def fetch_chunks(engine: Engine, chunk_ids: list[str]) -> list[dict]:
+    """2D.2: full passages for chunk ids cited by graph facts, in the order asked for."""
+    if not chunk_ids:
+        return []
+    with engine.connect() as conn:
+        rows = {row.chunk_id: row for row in conn.execute(FETCH_CHUNKS_SQL, {"ids": chunk_ids})}
+    return [
+        {
+            "chunk_id": rows[cid].chunk_id,
+            "doc_id": rows[cid].paper_id,
+            "section": "",
+            "text": rows[cid].text,
+            "entity_ids": list(rows[cid].entity_ids or []),
+            "score": None,  # came from graph evidence, not from similarity
+        }
+        for cid in chunk_ids
+        if cid in rows
+    ]
+
+
 def make_vector_retriever(
     engine: Engine,
     *,
