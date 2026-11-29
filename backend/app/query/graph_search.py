@@ -311,6 +311,10 @@ class Linker:
                 links.append(best)
         return links
 
+    def lookup(self, name: str, labels: list[str]) -> Link | None:
+        """Exact name, then 1D alias. No embedding guess; used by the API's /entity."""
+        return self._link_exact("name", name, labels) or self._link_alias("name", name, labels)
+
     def _link_exact(self, param: str, mention: str, labels: list[str]) -> Link | None:
         """2C.2.5 fix: an exact normalized-name match beats any embedding guess."""
         norm = normalize_name(mention)

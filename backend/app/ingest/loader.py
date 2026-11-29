@@ -13,6 +13,7 @@ import argparse
 import json
 import logging
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from neo4j import Driver, GraphDatabase
@@ -21,7 +22,7 @@ from sqlalchemy import Engine, create_engine
 
 from backend.app.database.schema import ensure_schema_sync
 from backend.app.embeddings import embed_texts
-from backend.app.ingest.chunking import load_chunks
+from backend.app.ingest.chunking import chunk_paper, load_chunks, save_chunks
 from backend.app.ingest.extractor import (
     ExtractionError,
     ModelConfig,
@@ -30,7 +31,7 @@ from backend.app.ingest.extractor import (
     estimate_cost,
     extract_chunk,
 )
-from backend.app.ingest.fetch_arxiv import load_papers
+from backend.app.ingest.fetch_arxiv import PAPERS_PATH, load_papers, save_papers
 from backend.app.ingest.graph_rows import build_graph_rows
 from backend.app.ingest.graph_writer import (
     load_papers_and_authors,
@@ -59,11 +60,12 @@ from backend.app.ontology import ChunkExtraction
 from backend.app.settings import get_settings
 
 EXTRACTIONS_PATH = Path("data/extractions.jsonl")
+Log = Callable[[str], None]  # where progress lines go: print, or an ingest job's log
 
 logger = logging.getLogger("loader")
 
 
-def run_extraction(chunks: list[dict], cache: PostgresExtractionCache) -> None:
+def run_extraction(chunks: list[dict], cache: PostgresExtractionCache, log: Log = print) -> None:
     settings = get_settings()
     # max_retries: the SDK retries rate limits, timeouts and 5xx with backoff (1C.8.3).
     client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
@@ -71,11 +73,17 @@ def run_extraction(chunks: list[dict], cache: PostgresExtractionCache) -> None:
     primary = ModelConfig(settings.extract_model, settings.extract_max_tokens, temperature=0.0)
     fallback = (
         # temperature=None: newer reasoning models may reject the parameter.
-        ModelConfig(settings.extract_fallback_model, settings.extract_fallback_max_tokens, None)
+        ModelConfig(
+            settings.extract_fallback_model,
+            settings.extract_fallback_max_tokens,
+            None,
+            api=settings.extract_fallback_api,
+            reasoning_effort=settings.extract_fallback_reasoning_effort,
+        )
         if settings.extract_fallback_model
         else None
     )
-    print(f"primary={primary.name} fallback={fallback.name if fallback else 'none'}")
+    log(f"primary={primary.name} fallback={fallback.name if fallback else 'none'}")
 
     ok, cached, escalated, failed = 0, 0, 0, []
     EXTRACTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -109,18 +117,18 @@ def run_extraction(chunks: list[dict], cache: PostgresExtractionCache) -> None:
             }
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             source = "cache" if result.from_cache else ("fallback" if result.escalated else "api")
-            print(
+            log(
                 f"[{i}/{len(chunks)}] {chunk['chunk_id']} ({source}): "
                 f"{len(extraction.entities)} entities, {len(extraction.relations)} relations, "
                 f"{len(extraction.paper_links)} paper links"
             )
 
-    print(
+    log(
         f"done: {ok} extracted ({cached} from cache, {escalated} escalated), "
         f"{len(failed)} failed -> {EXTRACTIONS_PATH}"
     )
     if failed:
-        print("failed chunks:", ", ".join(failed))
+        log("failed chunks: " + ", ".join(failed))
 
 
 def load_cached_extractions(
@@ -137,11 +145,11 @@ def load_cached_extractions(
 
 
 def run_resolution(
-    chunks: list[dict], cache: PostgresExtractionCache, client: OpenAI
+    chunks: list[dict], cache: PostgresExtractionCache, client: OpenAI, log: Log = print
 ) -> tuple[dict[str, ChunkExtraction], Resolution]:
     settings = get_settings()
     extractions = load_cached_extractions(chunks, cache, settings.extract_model)
-    print(f"extractions: {len(extractions)}/{len(chunks)} chunks found in cache")
+    log(f"extractions: {len(extractions)}/{len(chunks)} chunks found in cache")
     mentions = collect_mentions(extractions.values())
 
     judge = (
@@ -161,18 +169,18 @@ def run_resolution(
     write_merges(resolution.merges)
 
     reasons = Counter(merge.reason for merge in resolution.merges)
-    print(
+    log(
         f"resolved {len(mentions)} raw names -> {resolution.entity_count} entities, "
         f"{len(resolution.merges)} merges {dict(reasons)} -> {MERGES_PATH}"
     )
-    print(
+    log(
         f"judge ({settings.resolve_model or 'off'}): {resolution.judge_calls} grey-zone pairs, "
         f"{resolution.judge_errors} errors"
     )
     if resolution.judge_errors:
-        print("warning: failed judgements count as 'different'; check the log with -v")
+        log("warning: failed judgements count as 'different'; check the log with -v")
     for (node_type, canonical), names in sorted(aliases_for(resolution).items()):
-        print(f"  {node_type}: {canonical}  <=  {', '.join(names)}")
+        log(f"  {node_type}: {canonical}  <=  {', '.join(names)}")
     return extractions, resolution
 
 
@@ -193,6 +201,8 @@ def run_load(
     engine: Engine,
     client: OpenAI,
     reset: bool,
+    papers: list[dict] | None = None,
+    log: Log = print,
 ) -> None:
     """1E.0 order: constraints, resolution over cached extractions, papers and authors,
     entities/edges/chunks/mentions, then vectors, then the cross-store check."""
@@ -207,40 +217,95 @@ def run_load(
         if reset:
             reset_graph(driver, database)
             reset_vectors(engine)
-            print("reset: deleted all Neo4j nodes and Postgres chunks/entity_vectors")
+            log("reset: deleted all Neo4j nodes and Postgres chunks/entity_vectors")
         setup_constraints(driver, database)
 
-        extractions, resolution = run_resolution(chunks, cache, client)
+        extractions, resolution = run_resolution(chunks, cache, client, log)
         if len(extractions) < len(chunks):
-            print(
+            log(
                 f"warning: {len(chunks) - len(extractions)} chunks have no cached extraction; "
                 "run the extraction step first. They are loaded without mentions."
             )
 
-        rows = build_graph_rows(load_papers(), chunks, extractions, resolution)  # 1E.2
+        papers = papers if papers is not None else load_papers()
+        rows = build_graph_rows(papers, chunks, extractions, resolution)  # 1E.2
         load_papers_and_authors(driver, database, rows)  # 1E.1
         counts = write_graph_rows(driver, database, rows, chunks)  # 1E.3
-        print(
+        log(
             f"neo4j: {len(rows.papers)} papers, {len(rows.authors)} authors, "
             + ", ".join(f"{name} {n}" for name, n in sorted(counts.items()))
         )
 
         stored_chunks = store_chunks(engine, embed, chunk_records(chunks, rows))  # 1E.4.2
         stored_entities = store_entities(engine, embed, entity_records(rows))  # 1E.4.3
-        print(f"postgres: {stored_chunks} chunks, {stored_entities} entity vectors")
+        log(f"postgres: {stored_chunks} chunks, {stored_entities} entity vectors")
 
-        run_verify(driver, engine)
+        run_verify(driver, engine, log)
     finally:
         driver.close()
 
 
-def run_verify(driver: Driver, engine: Engine) -> bool:
+def run_verify(driver: Driver, engine: Engine, log: Log = print) -> bool:
     checks, counts = verify_load(driver, get_settings().neo4j_database, engine)
-    print("nodes:", dict(sorted(counts["nodes"].items())))
-    print("relationships:", dict(sorted(counts["relationships"].items())))
+    log(f"nodes: {dict(sorted(counts['nodes'].items()))}")
+    log(f"relationships: {dict(sorted(counts['relationships'].items()))}")
     for check in checks:
-        print(f"  {'PASS' if check.ok else 'FAIL'}  {check.name}: {check.detail}")
+        log(f"  {'PASS' if check.ok else 'FAIL'}  {check.name}: {check.detail}")
     return all(check.ok for check in checks)
+
+
+def ingest_papers(
+    new_papers: list[dict], *, max_chunks: int | None = None, log: Log = print
+) -> dict:
+    """3A.5: add papers to the corpus, then extract the new chunks and rebuild both stores.
+
+    New papers are merged into data/papers.jsonl, so resolution (1D) runs over the whole
+    corpus, not just the new papers; otherwise the same entity could become two nodes.
+    Every chunk without a cached extraction is extracted, not only the new papers' chunks,
+    so an interrupted ingest resumes where it stopped. Already-cached chunks cost nothing.
+    max_chunks caps how many chunks are extracted (spend control); any beyond it are loaded
+    without mentions and picked up by the next ingest.
+    """
+    settings = get_settings()
+    existing = load_papers() if PAPERS_PATH.exists() else []
+    known = {paper["id"] for paper in existing}
+    added = [paper for paper in new_papers if paper["id"] not in known]
+    papers = existing + added
+    save_papers(papers)
+    all_chunks = [chunk for paper in papers for chunk in chunk_paper(paper)]
+    save_chunks(all_chunks)
+    log(f"corpus: {len(added)} new papers, {len(papers)} total, {len(all_chunks)} chunks")
+
+    titles = {paper["id"]: paper["title"] for paper in papers}
+    chunks = [{**chunk, "title": titles.get(chunk["doc_id"], "")} for chunk in all_chunks]
+
+    engine = create_engine(
+        settings.postgres_url, pool_pre_ping=True, connect_args={"connect_timeout": 10}
+    )
+    try:
+        ensure_schema_sync(engine, settings.embedding_dim)
+        cache = PostgresExtractionCache(engine)
+        keys = {
+            chunk["chunk_id"]: cache_key(chunk["text"], settings.extract_model, chunk["title"])
+            for chunk in chunks
+        }
+        cached = cache.existing_keys(list(keys.values()))
+        to_extract = [chunk for chunk in chunks if keys[chunk["chunk_id"]] not in cached]
+        if max_chunks is not None:
+            to_extract = to_extract[:max_chunks]
+        log(f"extraction: {len(to_extract)} chunks to extract, {len(cached)} already cached")
+        client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
+        if to_extract:
+            run_extraction(to_extract, cache, log)
+        run_load(chunks, cache, engine, client, reset=False, papers=papers, log=log)
+    finally:
+        engine.dispose()
+    return {
+        "papers_added": len(added),
+        "papers_total": len(papers),
+        "chunks_total": len(chunks),
+        "chunks_extracted": len(to_extract),
+    }
 
 
 def main() -> None:

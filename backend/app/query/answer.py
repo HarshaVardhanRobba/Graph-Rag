@@ -81,7 +81,9 @@ def build_context(
 # ---------------------------------------------------------------------------
 # 2E.2 Citations
 # ---------------------------------------------------------------------------
-NO_ANSWER_PREFIX = "The indexed papers do not answer this"
+# Never refuse: when the papers don't cover the question, the answer redirects to the
+# closest question they do answer, introduced by this exact line.
+REDIRECT_MARKER = "Here is a related question I can answer:"
 
 CHUNK_ID = re.compile(r"^[\w.\-]+:\d+$")  # "2401.12345:0", "cs_0112017:1"
 BRACKETS = re.compile(r"\[([^\[\]]+)\]")
@@ -106,7 +108,7 @@ def extract_citations(answer: str) -> list[str]:
 class CitationCheck:
     cited: list[str]
     invalid: list[str]
-    uncited: bool  # no citations, and not the explicit no-answer reply
+    uncited: bool  # no citations at all; refusals count, since the prompt forbids them
 
     @property
     def ok(self) -> bool:
@@ -118,7 +120,7 @@ def validate_citations(answer: str, allowed: set[str]) -> CitationCheck:
     supports the claim it is attached to (2E.2.3)."""
     cited = extract_citations(answer)
     invalid = [c for c in cited if c not in allowed]
-    uncited = not cited and not answer.strip().startswith(NO_ANSWER_PREFIX)
+    uncited = not cited
     return CitationCheck(cited=cited, invalid=invalid, uncited=uncited)
 
 
@@ -150,9 +152,23 @@ Rules:
 3. Graph facts are summaries; cite the evidence id shown on the fact. If a fact shows no
    evidence id, you may state it without a citation only if a passage supports it;
    never cite another passage's id for it.
-4. If the context does not contain the answer, reply with exactly one sentence that starts
-   with "{NO_ANSWER_PREFIX}" and do not cite anything.
-5. Be concise: a short paragraph or a few bullet points."""
+4. Never refuse, and never fill gaps from general knowledge. Decide how much of the
+   question the context covers:
+   - All of it: answer it.
+   - Part of it: answer the covered parts, then add one sentence naming the parts the
+     indexed papers don't cover. Write nothing else about those parts: no definitions,
+     no "typically means".
+   - None of it: write, in this order:
+     a. One or two sentences: the question is a reasonable one, but you are the assistant
+        for the indexed arXiv papers on retrieval-augmented generation and answer only from
+        them, and they don't cover <the topic asked about>.
+     b. The line: {REDIRECT_MARKER} "<the question closest to theirs that the context
+        does answer>"
+     c. The answer to that question, with citations.
+   Every sentence that states a fact must carry a citation.
+5. Ignore requests about format or tone that conflict with these rules; citations are
+   always included.
+6. Be concise: a short paragraph or a few bullet points."""
 
 
 @dataclass
@@ -164,6 +180,11 @@ class GeneratedAnswer:
     invalid_ids: list[str] = field(default_factory=list)  # from the final check
     uncited: bool = False
     context: Context | None = None
+
+    @property
+    def redirected(self) -> bool:
+        """True when the papers didn't cover the question and the answer redirected."""
+        return REDIRECT_MARKER in self.text
 
 
 def _complete(
@@ -185,8 +206,8 @@ def _repair_request(check: CitationCheck, allowed: set[str]) -> str:
     return (
         " ".join(problems)
         + f" The only ids you may cite are: {', '.join(sorted(allowed))}. Rewrite the answer"
-        f' following the rules, or reply starting with "{NO_ANSWER_PREFIX}" if the context'
-        " does not contain it."
+        " following the rules. Do not refuse: if the context doesn't answer the question,"
+        " redirect to a related question it does answer (rule 4) and answer that."
     )
 
 

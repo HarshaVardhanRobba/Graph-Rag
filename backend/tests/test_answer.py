@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from backend.app.query.answer import (
-    NO_ANSWER_PREFIX,
+    REDIRECT_MARKER,
     build_context,
     extract_citations,
     fact_to_statement,
@@ -83,8 +83,8 @@ def test_validation_flags_invalid_and_uncited_answers():
     bad = validate_citations("Yes [2401.1:0] [9999.9:9].", allowed)
     assert bad.invalid == ["9999.9:9"] and not bad.ok
     assert validate_citations("Yes, it does.", allowed).uncited  # 2E.2.4 closed
-    no_answer = validate_citations(f"{NO_ANSWER_PREFIX}: nothing about X.", allowed)
-    assert no_answer.ok
+    refusal = validate_citations("The indexed papers do not answer this.", allowed)
+    assert refusal.uncited and not refusal.ok  # refusals are no longer accepted
 
 
 def test_strip_keeps_sentences_and_valid_ids():
@@ -137,3 +137,33 @@ def test_uncited_answer_gets_a_repair_attempt():
     result, client = run("RAG helps.", "RAG helps [2401.1:0].")
     assert result.citations_ok and result.repaired
     assert "no citations" in client.requests[1]["messages"][-1]["content"]
+
+
+def test_prompt_allows_partial_answers():
+    from backend.app.query.answer import ANSWER_SYSTEM
+
+    assert "answer the covered parts" in ANSWER_SYSTEM
+    assert "never fill gaps from general knowledge" in ANSWER_SYSTEM
+    # a partial answer has citations, so it passes the check without a repair
+    result, client = run("Graph RAG uses graphs [2401.1:0]. The papers do not cover hybrid RAG.")
+    assert result.citations_ok and not result.repaired and len(client.requests) == 1
+
+
+def test_refusal_is_repaired_into_a_cited_redirect():
+    redirect = (
+        "That's a reasonable question, but I answer only from the indexed RAG papers, and "
+        "they don't cover hybrid RAG.\n"
+        f'{REDIRECT_MARKER} "How does graph RAG work?"\n'
+        "Graph RAG models relations between knowledge pieces [2401.1:0]."
+    )
+    result, client = run("The indexed papers do not answer this.", redirect)
+    assert result.citations_ok and result.repaired and result.redirected
+    repair = client.requests[1]["messages"][-1]["content"]
+    assert "Do not refuse" in repair
+
+
+def test_prompt_requires_redirect_instead_of_refusal():
+    from backend.app.query.answer import ANSWER_SYSTEM
+
+    assert "Never refuse" in ANSWER_SYSTEM and REDIRECT_MARKER in ANSWER_SYSTEM
+    assert "do not answer this" not in ANSWER_SYSTEM

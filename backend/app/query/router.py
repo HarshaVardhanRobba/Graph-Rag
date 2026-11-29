@@ -37,7 +37,13 @@ Routes:
   Example: "How does Self-RAG improve on RAG and why does it work?"
 
 confidence is 0-1: how sure you are that this route is the best one. Use below 0.6 when
-two routes seem equally right."""
+two routes seem equally right.
+
+search_query: the question rewritten as a short search query for the papers. Keep every
+technical term and entity name exactly as written; drop greetings, politeness, context
+about the user, and instructions such as "give citations" or "be detailed". Example:
+"Hey, I have important work, can you explain how Self-RAG differs from basic RAG? Please
+cite sources." -> "how Self-RAG differs from basic RAG". For chitchat, repeat the message."""
 
 # 2A.3.2-3: forced tool call, route is an enum, both fields required
 ROUTER_TOOL_NAME = "route_question"
@@ -51,8 +57,12 @@ ROUTER_TOOL: dict = {
             "properties": {
                 "route": {"type": "string", "enum": list(ROUTES)},
                 "confidence": {"type": "number", "description": "0.0 to 1.0"},
+                "search_query": {
+                    "type": "string",
+                    "description": "The question as a short search query, without filler.",
+                },
             },
-            "required": ["route", "confidence"],
+            "required": ["route", "confidence", "search_query"],
             "additionalProperties": False,
         },
         "strict": True,
@@ -63,6 +73,7 @@ ROUTER_TOOL: dict = {
 class RouteDecision(BaseModel):
     route: Route
     confidence: float = Field(ge=0.0, le=1.0)
+    search_query: str = ""
 
 
 class RouteResult(TypedDict):
@@ -70,6 +81,9 @@ class RouteResult(TypedDict):
     confidence: float  # the model's own number, even when the route was overridden (2A.4.5)
     overridden: bool  # True when the low-confidence rule or an error changed the route
     error: str | None
+    # Used for retrieval (embedding, graph planning); the answer model still sees the
+    # original question. Falls back to the question itself when empty or on any error.
+    search_query: str
 
 
 def route_question(
@@ -99,7 +113,15 @@ def route_question(
         decision = RouteDecision.model_validate(json.loads(tool_calls[0].function.arguments))
     except Exception as exc:  # 2A.6.3: any failure -> "both", confidence 0
         logger.warning("routing failed, using %r: %s", SAFE_ROUTE, exc)
-        return {"route": SAFE_ROUTE, "confidence": 0.0, "overridden": True, "error": str(exc)}
+        return {
+            "route": SAFE_ROUTE,
+            "confidence": 0.0,
+            "overridden": True,
+            "error": str(exc),
+            "search_query": question,
+        }
+
+    search_query = decision.search_query.strip() or question
 
     if decision.confidence < min_confidence:  # 2A.4.2: applies to every route, chitchat too
         return {
@@ -107,12 +129,14 @@ def route_question(
             "confidence": decision.confidence,
             "overridden": decision.route != SAFE_ROUTE,
             "error": None,
+            "search_query": search_query,
         }
     return {
         "route": decision.route,
         "confidence": decision.confidence,
         "overridden": False,
         "error": None,
+        "search_query": search_query,
     }
 
 
@@ -123,7 +147,12 @@ CHITCHAT_SYSTEM = """You are the assistant for a question-answering system over 
 abstracts about retrieval-augmented generation (RAG). Reply briefly and politely. If asked
 what you can do, say you answer questions about the indexed papers: their methods,
 datasets, tasks, metrics, authors, and how they relate. Do not answer research questions
-from memory; invite the user to ask them so you can search the papers."""
+from memory; invite the user to ask them so you can search the papers.
+
+If the message asks about something outside those papers, never just refuse: say the
+question is a reasonable one, explain that you are the assistant for arXiv papers on
+retrieval-augmented generation, and suggest one concrete question about those papers they
+could ask instead, introduced by "A question I can answer is:"."""
 
 CHITCHAT_FALLBACK = (
     "Hi! I answer questions about the indexed arXiv papers on retrieval-augmented generation."

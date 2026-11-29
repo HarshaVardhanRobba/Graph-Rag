@@ -199,3 +199,36 @@ def test_paper_title_is_sent_with_every_chunk():
     user_message = client.requests[0]["messages"][1]["content"]
     assert user_message.startswith("Paper title: Self-RAG: Learning to Retrieve")
     assert "Our method beats RAG." in user_message
+
+
+def test_fallback_api_error_keeps_cheap_answer_instead_of_crashing():
+    """Real failure seen in 3A ingest: the fallback model rejected the request (HTTP 400)."""
+    client = FakeClient([MESSY])  # cheap answer is messy -> escalation is attempted
+    real_create = client.chat.completions.create
+
+    def create(**kwargs):
+        if kwargs["model"] == "strong":
+            raise RuntimeError("400 - function tools not supported for this model")
+        return real_create(**kwargs)
+
+    client.chat.completions.create = create
+    result = run(client, FakeCache(), fallback=STRONG)
+    assert not result.escalated
+    assert [e.name for e in result.extraction.entities] == ["A"]
+
+
+def test_responses_api_fallback_is_parsed():
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        item = SimpleNamespace(type="function_call", arguments=json.dumps(VALID))
+        return SimpleNamespace(output=[SimpleNamespace(type="reasoning"), item])
+
+    client = FakeClient([INVALID, INVALID, INVALID])  # cheap model fails every attempt
+    client.responses = SimpleNamespace(create=create)
+    strong = ModelConfig("strong", 4000, None, api="responses", reasoning_effort="low")
+    result = run(client, FakeCache(), fallback=strong)
+    assert result.escalated and result.extraction.relations
+    assert calls[0]["reasoning"] == {"effort": "low"}
+    assert calls[0]["tool_choice"] == {"type": "function", "name": "record_extraction"}

@@ -53,6 +53,10 @@ class Neo4jPgGraphStore:
     def aliases(self, labels: list[str]) -> list[dict]:
         return self.run(ALIASES_CYPHER, {"labels": labels})
 
+    def clear_cache(self) -> None:
+        """Call after an ingest: new papers may add authors."""
+        self._authors = None
+
     def authors(self) -> list[dict]:
         if self._authors is None:  # small and static between loads: cache per store
             self._authors = self.run(AUTHORS_CYPHER, {})

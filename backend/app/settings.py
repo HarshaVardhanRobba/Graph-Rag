@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import quote
 
 from pydantic import model_validator
@@ -59,6 +60,14 @@ class Settings(BaseSettings):
     path_limit: int = 200  # 2C.4.2: paths examined per query
     fact_limit: int = 60  # 2C.4.2: facts returned to the model
 
+    # API (Part 3A)
+    # 3A.6.3: when set, every endpoint except /health requires the header X-API-Key.
+    api_key: str | None = None
+    cors_origins: list[str] = ["http://localhost:8501"]  # 3A.6.2
+    # 3A.4.2: raw exception text in 500 responses. Off: the caller gets a reference id and
+    # the details go to the server log.
+    api_expose_errors: bool = False
+
     # Context and answer (Parts 2D, 2E)
     # 2D.2: extra passages fetched for graph-fact evidence. 10, not 6: at 6 a fact's real
     # evidence was cut and the model cited a neighbouring chunk for it instead.
@@ -76,6 +85,10 @@ class Settings(BaseSettings):
     # Escalation: hard chunks go to a stronger model (unset = no escalation)
     extract_fallback_model: str | None = None
     extract_fallback_max_tokens: int = 4000
+    # gpt-6.2-sol rejects forced function tools on Chat Completions (any reasoning_effort),
+    # so the fallback goes through the Responses API.
+    extract_fallback_api: Literal["chat", "responses"] = "responses"
+    extract_fallback_reasoning_effort: str | None = "low"
     escalate_drop_ratio: float = 0.5
 
     # Entity resolution (Part 1D)

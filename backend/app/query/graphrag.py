@@ -29,7 +29,15 @@ GraphRetriever = Callable[[str, Callable[[], list[float]] | None], GraphResult]
 # question, facts, passages -> cited, verified answer (2D/2E, answer.py)
 Generator = Callable[[str, list[dict], list[dict]], GeneratedAnswer]
 
-NOTHING_FOUND = "I could not find anything relevant in the indexed papers."
+# Used only when retrieval returns nothing at all (e.g. empty stores), so there is no
+# context to cite. Still not a flat refusal: it says what the assistant can answer.
+NOTHING_FOUND = (
+    "That's a reasonable question, but I'm the assistant for the indexed arXiv papers on "
+    "retrieval-augmented generation, and I found nothing in them related to it. I can "
+    "answer questions about the methods, datasets, tasks, metrics and authors in those "
+    'papers, for example: "Which methods improve on RAG?" or "Which datasets was a '
+    'method evaluated on?"'
+)
 
 
 @dataclass
@@ -39,6 +47,7 @@ class AnswerResult:
     confidence: float
     route_overridden: bool
     route_error: str | None = None
+    search_query: str = ""  # what retrieval used; the answer model saw the question
     ran_vector: bool = False
     ran_graph: bool = False
     graph: GraphResult | None = None  # template, links and fallback reason, for 2F
@@ -49,6 +58,7 @@ class AnswerResult:
     citations_ok: bool | None = None  # 2E: None when no answer was generated
     cited_ids: list[str] = field(default_factory=list)
     repaired: bool = False  # 2E.3: a second answer call was needed
+    redirected: bool = False  # papers didn't cover it; answered a related question
     context_passages: list[dict] = field(default_factory=list)  # what the model saw
     latency_ms: dict[str, int] = field(default_factory=dict)  # per step, for the 2F log
 
@@ -77,7 +87,7 @@ def graphrag_answer(
         if not cached_vector:
             assert embed_question is not None
             step = time.perf_counter()
-            cached_vector.append(embed_question(question))
+            cached_vector.append(embed_question(result.search_query))
             result.embed_calls += 1
             result.latency_ms["embed"] = _ms(step)
         return cached_vector[0]
@@ -97,11 +107,14 @@ def graphrag_answer(
         confidence=routed["confidence"],
         route_overridden=routed["overridden"],
         route_error=routed["error"],
+        search_query=routed["search_query"],
     )
     result.latency_ms["route"] = _ms(step)
     if verbose:
         note = " (overridden to both)" if routed["overridden"] else ""
         print(f"route={routed['route']} confidence={routed['confidence']:.2f}{note}")
+        if routed["search_query"] != question:
+            print(f"search query: {routed['search_query']!r}")
 
     # 2A.5.1 chitchat: no retrieval, one short reply
     if result.route == "chitchat":
@@ -120,7 +133,7 @@ def graphrag_answer(
     if result.route in ("graph", "both") and graph_retrieve is not None:
         step = time.perf_counter()
         result.graph = graph_retrieve(
-            question, question_vector if embed_question is not None else None
+            result.search_query, question_vector if embed_question is not None else None
         )
         result.facts = result.graph.facts
         result.ran_graph = True
@@ -152,6 +165,7 @@ def graphrag_answer(
     # 2A.5.6: never answer from an empty context, and spend no model call on it
     if not result.facts and not result.passages:
         result.answer = NOTHING_FOUND
+        result.redirected = True
         result.latency_ms["total"] = _ms(started)
         return result
 
@@ -163,6 +177,7 @@ def graphrag_answer(
     result.citations_ok = generated.citations_ok
     result.cited_ids = generated.cited_ids
     result.repaired = generated.repaired
+    result.redirected = generated.redirected
     if generated.context is not None:
         result.context_passages = generated.context.passages
     if verbose:

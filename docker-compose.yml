@@ -82,6 +82,13 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       # Must match the user in the neo4j service's NEO4J_AUTH.
       NEO4J_USERNAME: neo4j
+      # Browsers reach the UI at localhost:8501; the UI itself calls the API server-side.
+      CORS_ORIGINS: '["http://localhost:8501"]'
+
+    # data/ holds papers.jsonl and chunks.jsonl: POST /ingest adds to the same corpus
+    # the loader CLI uses, and it survives container rebuilds.
+    volumes:
+      - ./data:/app/data
 
     depends_on:
       postgres:
@@ -117,6 +124,8 @@ services:
 
     environment:
       API_BASE_URL: http://backend:8000
+      # Only needed when the API sets API_KEY (3A.6.3); empty = no key sent.
+      API_KEY: ${API_KEY:-}
       PYTHONPATH: /app
 
     depends_on:

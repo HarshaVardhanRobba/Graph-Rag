@@ -9,7 +9,7 @@ import json
 import logging
 from collections import Counter
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from openai import OpenAI
 from pydantic import ValidationError
@@ -193,10 +193,41 @@ class ModelConfig:
     name: str
     max_tokens: int = 1500
     temperature: float | None = 0.0
+    # "chat" = Chat Completions. "responses" = the Responses API, needed by reasoning models
+    # such as gpt-6.2-sol, which reject forced function tools on Chat Completions.
+    api: Literal["chat", "responses"] = "chat"
+    reasoning_effort: str | None = None  # responses API only, e.g. "low"
+
+
+def _call_responses_api(client: OpenAI, model: ModelConfig, user_message: str) -> str:
+    function = EXTRACTION_TOOL["function"]
+    tool = {
+        "type": "function",
+        "name": function["name"],
+        "description": function["description"],
+        "parameters": function["parameters"],
+        "strict": True,
+    }
+    optional = {"reasoning": {"effort": model.reasoning_effort}} if model.reasoning_effort else {}
+    response = client.responses.create(
+        model=model.name,
+        max_output_tokens=model.max_tokens,
+        instructions=SYSTEM_PROMPT,
+        input=user_message,
+        tools=[tool],
+        tool_choice={"type": "function", "name": EXTRACTION_TOOL_NAME},
+        **optional,
+    )
+    calls = [item for item in response.output if item.type == "function_call"]
+    if not calls:
+        raise MissingToolCallError("The model did not call the extraction tool.")
+    return calls[0].arguments
 
 
 def call_model(client: OpenAI, model: ModelConfig, user_message: str) -> str:
     """Return the JSON arguments of the forced tool call."""
+    if model.api == "responses":
+        return _call_responses_api(client, model, user_message)
     optional = {} if model.temperature is None else {"temperature": model.temperature}
     response = client.chat.completions.create(
         model=model.name,
@@ -314,8 +345,11 @@ def extract_chunk(
 
     try:
         strong, _, _ = _extract_with(chunk_text, client, fallback, min_conf, paper_title)
-    except ExtractionError:
+    except Exception as exc:  # any fallback failure (API error included) keeps the cheap answer
+        logger.warning("fallback %s failed: %s", fallback.name, exc)
         if primary is None:
+            if not isinstance(exc, ExtractionError):
+                raise ExtractionError(f"fallback {fallback.name} failed: {exc}") from exc
             raise  # both models failed
         cache.put(key, model.name, primary)  # strong model failed: keep the cheap answer
         return ExtractionResult(primary)

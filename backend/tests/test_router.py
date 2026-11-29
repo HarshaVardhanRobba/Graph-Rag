@@ -45,7 +45,13 @@ def route(*responses, min_confidence=0.6):
 # ---------------------------------------------------------------------------
 def test_confident_route_is_kept_and_call_is_forced():
     result, client = route({"route": "graph", "confidence": 0.9})
-    assert result == {"route": "graph", "confidence": 0.9, "overridden": False, "error": None}
+    assert result == {
+        "route": "graph",
+        "confidence": 0.9,
+        "overridden": False,
+        "error": None,
+        "search_query": "q",  # no rewrite returned: falls back to the question
+    }
     request = client.requests[0]
     assert request["tool_choice"]["function"]["name"] == router.ROUTER_TOOL_NAME
     assert request["max_completion_tokens"] == 100
@@ -170,6 +176,8 @@ def test_nothing_found_makes_no_generation_call():  # 2A.5.6
     result, _, _, generate = answer({"route": "both", "confidence": 0.9}, facts=[], passages=[])
     assert result.answer == NOTHING_FOUND
     assert generate.calls == 0
+    assert result.redirected  # still not a flat refusal
+    assert "for example" in result.answer
 
 
 def test_router_error_still_answers_through_both():
@@ -206,3 +214,45 @@ def test_question_is_embedded_at_most_once(payload, facts, embeds):
     assert result.embed_spy.calls == embeds == result.embed_calls
     if embeds:
         assert "embed" in result.latency_ms
+
+
+# ---------------------------------------------------------------------------
+# search query rewrite: retrieval uses the cleaned query, the answer the original question
+# ---------------------------------------------------------------------------
+CHATTY = "Hey, I have important work. Can you explain GFM-RAG? Please cite sources!"
+
+
+def test_router_returns_cleaned_search_query_and_falls_back_on_error():
+    client = FakeClient({"route": "vector", "confidence": 0.9, "search_query": " GFM-RAG "})
+    result = route_question(CHATTY, client=client, model="m")
+    assert result["search_query"] == "GFM-RAG"
+    assert "search_query" in router.ROUTER_TOOL["function"]["parameters"]["required"]
+
+    failed = route_question(CHATTY, client=FakeClient(RuntimeError("down")), model="m")
+    assert failed["search_query"] == CHATTY
+
+
+def test_retrieval_uses_search_query_and_answer_uses_question():
+    client = FakeClient({"route": "both", "confidence": 0.9, "search_query": "GFM-RAG"})
+    embedded, planned, answered = [], [], []
+
+    def graph(question, vector):
+        planned.append(question)
+        return GraphResult(facts=FACTS, template="t")
+
+    def generate(question, facts, passages):
+        answered.append(question)
+        return GeneratedAnswer("GFM-RAG uses graphs [2401.00001:0].", True, ["2401.00001:0"])
+
+    result = graphrag_answer(
+        CHATTY,
+        client=client,
+        settings=Settings(_env_file=None),
+        embed_question=lambda q: embedded.append(q) or [0.1],
+        vector_retrieve=lambda vector: PASSAGES,
+        graph_retrieve=graph,
+        generate=generate,
+    )
+    assert embedded == ["GFM-RAG"] and planned == ["GFM-RAG"]
+    assert answered == [CHATTY]  # the answer model sees the user's own wording
+    assert result.search_query == "GFM-RAG"
