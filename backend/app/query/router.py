@@ -22,7 +22,8 @@ SAFE_ROUTE: Route = "both"
 # 2A.2 The four routes: this prompt is the contract
 # ---------------------------------------------------------------------------
 ROUTER_SYSTEM = """You route questions for a question-answering system over a knowledge graph
-and a vector index built from arXiv paper abstracts about retrieval-augmented generation (RAG). Pick exactly one route and say how confident you are.
+and a vector index built from arXiv paper abstracts about retrieval-augmented generation
+(RAG). Pick exactly one route and say how confident you are.
 
 Routes:
 - chitchat: greetings, thanks, questions about the assistant itself, or anything not about

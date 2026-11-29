@@ -1,9 +1,10 @@
 import pytest
 
+from backend.app.embeddings import vector_literal
 from backend.app.ingest.graph_rows import build_graph_rows, entity_key, paper_url
 from backend.app.ingest.graph_writer import edge_query, entity_query
 from backend.app.ingest.resolve import Resolution
-from backend.app.ingest.vector_writer import _vector_literal, chunk_records, entity_records
+from backend.app.ingest.vector_writer import chunk_records, entity_records
 from backend.app.ontology import ChunkExtraction, Entity, PaperLink, Relation
 
 PAPERS = [
@@ -124,4 +125,4 @@ def test_cypher_labels_come_only_from_the_ontology():
 
 def test_old_style_id_url_and_vector_literal():
     assert paper_url("cs_0112017") == "https://arxiv.org/abs/cs/0112017"
-    assert _vector_literal([0.5, -1.0]) == "[0.5,-1]"
+    assert vector_literal([0.5, -1.0]) == "[0.5,-1]"

@@ -117,14 +117,17 @@ def answer(route_payload, *, facts=FACTS, passages=PASSAGES, extra=()):
     client = FakeClient(route_payload, *extra)
     vector, graph = Spy(passages), Spy(facts)
     generate = Spy("generated answer")
+    embed = Spy([0.1, 0.2])
     result = graphrag_answer(
         "q",
         client=client,
         settings=Settings(_env_file=None),
+        embed_question=embed,
         vector_retrieve=vector,
         graph_retrieve=graph,
         generate=generate,
     )
+    result.embed_spy = embed
     return result, vector, graph, generate
 
 
@@ -180,3 +183,24 @@ def test_unbuilt_retrievers_mean_nothing_found():
         settings=Settings(_env_file=None),
     )
     assert result.answer == NOTHING_FOUND
+
+
+# ---------------------------------------------------------------------------
+# 2B.1.5 the question is embedded at most once, and only when a vector search runs
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("payload", "facts", "embeds"),
+    [
+        ({"route": "chitchat", "confidence": 0.9}, FACTS, 0),
+        ({"route": "graph", "confidence": 0.9}, FACTS, 0),  # graph found facts: no vector
+        ({"route": "graph", "confidence": 0.9}, [], 1),  # safety net ran vector
+        ({"route": "vector", "confidence": 0.9}, FACTS, 1),
+        ({"route": "both", "confidence": 0.9}, FACTS, 1),
+    ],
+)
+def test_question_is_embedded_at_most_once(payload, facts, embeds):
+    extra = ("Hi!",) if payload["route"] == "chitchat" else ()
+    result, vector, _, _ = answer(payload, facts=facts, extra=extra)
+    assert result.embed_spy.calls == embeds == result.embed_calls
+    if embeds:
+        assert "embed" in result.latency_ms

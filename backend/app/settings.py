@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     router_max_tokens: int = 100
     chitchat_max_tokens: int = 200
 
+    # Vector retrieval (Part 2B)
+    vector_top_k: int = 5  # default passages per question; the API may pass its own
+    max_top_k: int = 50  # hard upper bound on any requested top_k
+    pg_ef_search: int = 100  # HNSW candidates inspected per query; kept >= top_k
+    vector_min_score: float | None = None  # optional cosine cutoff; unset = always top_k
+
     # Extraction (Part 1C)
     min_extract_conf: float = 0.5
     extract_max_tokens: int = 1500

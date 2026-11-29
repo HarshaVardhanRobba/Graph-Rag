@@ -13,8 +13,21 @@ def unit(vector: list[float]) -> list[float]:
     return [x / length for x in vector] if length else vector
 
 
+def vector_literal(vector: list[float]) -> str:
+    """pgvector accepts '[0.1,0.2,...]' cast to vector; no driver adapter needed."""
+    return "[" + ",".join(f"{x:.7g}" for x in vector) + "]"
+
+
 def dot(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def embed_query(
+    client: OpenAI, text: str, model: str, dimensions: int | None = None
+) -> list[float]:
+    """2B.1: embed one question, raw text with no prefix. Same model and dimensions as
+    ingestion, or the vectors are not comparable."""
+    return embed_texts(client, [text], model, dimensions)[0]
 
 
 def embed_texts(

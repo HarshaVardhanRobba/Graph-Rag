@@ -8,15 +8,11 @@ from collections.abc import Callable
 
 from sqlalchemy import Engine, text
 
+from backend.app.embeddings import vector_literal
 from backend.app.ingest.graph_rows import GraphRows, entity_key
 
 Embedder = Callable[[list[str]], list[list[float]]]
 CHUNK_EMBED_BATCH = 100  # 1E.4.2
-
-
-def _vector_literal(vector: list[float]) -> str:
-    """pgvector accepts '[0.1,0.2,...]' cast to vector; no driver adapter needed."""
-    return "[" + ",".join(f"{x:.7g}" for x in vector) + "]"
 
 
 CHUNK_UPSERT = text(
@@ -80,7 +76,7 @@ def store_chunks(engine: Engine, embed: Embedder, records: list[dict]) -> int:
         batch = records[start : start + CHUNK_EMBED_BATCH]
         vectors = embed([record["text"] for record in batch])
         params = [
-            {**record, "embedding": _vector_literal(vector)}
+            {**record, "embedding": vector_literal(vector)}
             for record, vector in zip(batch, vectors, strict=True)
         ]
         with engine.begin() as conn:
@@ -93,7 +89,7 @@ def store_entities(engine: Engine, embed: Embedder, records: list[dict]) -> int:
         return 0
     vectors = embed([f"{record['label']}: {record['name']}" for record in records])
     params = [
-        {**record, "embedding": _vector_literal(vector)}
+        {**record, "embedding": vector_literal(vector)}
         for record, vector in zip(records, vectors, strict=True)
     ]
     with engine.begin() as conn:

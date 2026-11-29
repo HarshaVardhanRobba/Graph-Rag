@@ -3,9 +3,12 @@
 graphrag_answer runs the steps in order:
     2A route -> 2B vector retrieval and/or 2C graph retrieval -> 2D/2E generate -> 2F log
 
-2A is implemented here and in router.py. Retrieval (2B, 2C) and generation (2D/2E) are
-passed in as functions, so each part can be built and tested on its own; until a part
+2A lives in router.py, 2B in vector_search.py. Retrieval (2B, 2C) and generation (2D/2E)
+are passed in as functions, so each part can be built and tested on its own; until a part
 exists, its function is None and contributes nothing.
+
+The question is embedded at most once per request (2B.1.5): question_vector() computes it
+on first use and every later caller reuses it.
 """
 
 import time
@@ -17,8 +20,8 @@ from openai import OpenAI
 from backend.app.query.router import chitchat_answer, route_question
 from backend.app.settings import Settings, get_settings
 
-# Retrieval returns plain dicts for now; 2B/2C will define their exact shape.
-VectorRetriever = Callable[[str], list[dict]]  # question -> passages (2B)
+QuestionEmbedder = Callable[[str], list[float]]  # question -> unit vector (2B.1)
+VectorRetriever = Callable[[list[float]], list[dict]]  # question vector -> passages (2B)
 GraphRetriever = Callable[[str], list[dict]]  # question -> facts (2C)
 Generator = Callable[[str, list[dict], list[dict]], str]  # question, facts, passages (2D/2E)
 
@@ -37,6 +40,7 @@ class AnswerResult:
     vector_fallback: bool = False  # 2A.5.5: graph route found nothing, vector ran too
     facts: list[dict] = field(default_factory=list)
     passages: list[dict] = field(default_factory=list)
+    embed_calls: int = 0  # 2B.1.5: should never exceed 1
     latency_ms: dict[str, int] = field(default_factory=dict)  # per step, for the 2F log
 
 
@@ -49,6 +53,7 @@ def graphrag_answer(
     *,
     client: OpenAI,
     settings: Settings | None = None,
+    embed_question: QuestionEmbedder | None = None,
     vector_retrieve: VectorRetriever | None = None,
     graph_retrieve: GraphRetriever | None = None,
     generate: Generator | None = None,
@@ -56,6 +61,17 @@ def graphrag_answer(
 ) -> AnswerResult:
     settings = settings or get_settings()
     started = time.perf_counter()
+    cached_vector: list[list[float]] = []
+
+    def question_vector() -> list[float]:
+        """Embed the question on first use only; 2C's fallback will reuse it too."""
+        if not cached_vector:
+            assert embed_question is not None
+            step = time.perf_counter()
+            cached_vector.append(embed_question(question))
+            result.embed_calls += 1
+            result.latency_ms["embed"] = _ms(step)
+        return cached_vector[0]
 
     # 2A: route first (2A.1.2)
     step = time.perf_counter()
@@ -102,9 +118,10 @@ def graphrag_answer(
     if result.route == "graph" and not result.facts:  # 2A.5.5 safety net
         run_vector = True
         result.vector_fallback = True
-    if run_vector and vector_retrieve is not None:
+    if run_vector and vector_retrieve is not None and embed_question is not None:
+        query_vector = question_vector()
         step = time.perf_counter()
-        result.passages = vector_retrieve(question)
+        result.passages = vector_retrieve(query_vector)
         result.ran_vector = True
         result.latency_ms["vector"] = _ms(step)
 
