@@ -1,13 +1,12 @@
 """Ingestion loader.
 
-Covers Part 1C (cost estimate with --dry-run, then the extraction run) and Part 1D
-(--resolve: entity resolution over every cached extraction). Part 1E (load Neo4j +
-Postgres) will be added to this file.
-
-Usage (from the project root, with Docker's postgres running):
-    uv run python -m backend.app.ingest.loader --dry-run
-    uv run python -m backend.app.ingest.loader --max-chunks 5
-    uv run python -m backend.app.ingest.loader --resolve
+Steps, in the order a full ingestion runs them (from the project root, Docker running):
+    uv run python -m backend.app.ingest.loader --dry-run      # 1C.1 cost estimate
+    uv run python -m backend.app.ingest.loader                # 1C extraction (cached)
+    uv run python -m backend.app.ingest.loader --resolve      # 1D entity resolution only
+    uv run python -m backend.app.ingest.loader --load         # 1D + 1E: write both stores
+    uv run python -m backend.app.ingest.loader --verify       # 1E.5 cross-store checks
+    uv run python -m backend.app.ingest.loader --load --reset # clean rebuild (1E.6.3)
 """
 
 import argparse
@@ -16,9 +15,11 @@ import logging
 from collections import Counter
 from pathlib import Path
 
+from neo4j import Driver, GraphDatabase
 from openai import OpenAI
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 
+from backend.app.database.schema import ensure_schema_sync
 from backend.app.embeddings import embed_texts
 from backend.app.ingest.chunking import load_chunks
 from backend.app.ingest.extractor import (
@@ -30,14 +31,30 @@ from backend.app.ingest.extractor import (
     extract_chunk,
 )
 from backend.app.ingest.fetch_arxiv import load_papers
+from backend.app.ingest.graph_rows import build_graph_rows
+from backend.app.ingest.graph_writer import (
+    load_papers_and_authors,
+    reset_graph,
+    setup_constraints,
+    write_graph_rows,
+)
 from backend.app.ingest.resolve import (
     MERGES_PATH,
     LLMJudge,
+    Resolution,
     aliases_for,
     collect_mentions,
     resolve_mentions,
     write_merges,
 )
+from backend.app.ingest.vector_writer import (
+    chunk_records,
+    entity_records,
+    reset_vectors,
+    store_chunks,
+    store_entities,
+)
+from backend.app.ingest.verify import verify_load
 from backend.app.ontology import ChunkExtraction
 from backend.app.settings import get_settings
 
@@ -119,10 +136,10 @@ def load_cached_extractions(
     return found
 
 
-def run_resolution(chunks: list[dict], cache: PostgresExtractionCache) -> None:
+def run_resolution(
+    chunks: list[dict], cache: PostgresExtractionCache, client: OpenAI
+) -> tuple[dict[str, ChunkExtraction], Resolution]:
     settings = get_settings()
-    client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
-
     extractions = load_cached_extractions(chunks, cache, settings.extract_model)
     print(f"extractions: {len(extractions)}/{len(chunks)} chunks found in cache")
     mentions = collect_mentions(extractions.values())
@@ -134,7 +151,9 @@ def run_resolution(chunks: list[dict], cache: PostgresExtractionCache) -> None:
     )
     resolution = resolve_mentions(
         mentions,
-        embed=lambda texts: embed_texts(client, texts, settings.openai_embedding_model),
+        embed=lambda texts: embed_texts(
+            client, texts, settings.openai_embedding_model, settings.embedding_dim
+        ),
         threshold=settings.resolve_threshold,
         grey_low=settings.resolve_grey_low,
         judge=judge,
@@ -154,6 +173,74 @@ def run_resolution(chunks: list[dict], cache: PostgresExtractionCache) -> None:
         print("warning: failed judgements count as 'different'; check the log with -v")
     for (node_type, canonical), names in sorted(aliases_for(resolution).items()):
         print(f"  {node_type}: {canonical}  <=  {', '.join(names)}")
+    return extractions, resolution
+
+
+def open_neo4j() -> Driver:
+    settings = get_settings()
+    driver = GraphDatabase.driver(
+        settings.neo4j_uri,
+        auth=(settings.neo4j_username, settings.neo4j_password),
+        connection_timeout=10,
+    )
+    driver.verify_connectivity()
+    return driver
+
+
+def run_load(
+    chunks: list[dict],
+    cache: PostgresExtractionCache,
+    engine: Engine,
+    client: OpenAI,
+    reset: bool,
+) -> None:
+    """1E.0 order: constraints, resolution over cached extractions, papers and authors,
+    entities/edges/chunks/mentions, then vectors, then the cross-store check."""
+    settings = get_settings()
+    database = settings.neo4j_database
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        return embed_texts(client, texts, settings.openai_embedding_model, settings.embedding_dim)
+
+    driver = open_neo4j()
+    try:
+        if reset:
+            reset_graph(driver, database)
+            reset_vectors(engine)
+            print("reset: deleted all Neo4j nodes and Postgres chunks/entity_vectors")
+        setup_constraints(driver, database)
+
+        extractions, resolution = run_resolution(chunks, cache, client)
+        if len(extractions) < len(chunks):
+            print(
+                f"warning: {len(chunks) - len(extractions)} chunks have no cached extraction; "
+                "run the extraction step first. They are loaded without mentions."
+            )
+
+        rows = build_graph_rows(load_papers(), chunks, extractions, resolution)  # 1E.2
+        load_papers_and_authors(driver, database, rows)  # 1E.1
+        counts = write_graph_rows(driver, database, rows, chunks)  # 1E.3
+        print(
+            f"neo4j: {len(rows.papers)} papers, {len(rows.authors)} authors, "
+            + ", ".join(f"{name} {n}" for name, n in sorted(counts.items()))
+        )
+
+        stored_chunks = store_chunks(engine, embed, chunk_records(chunks, rows))  # 1E.4.2
+        stored_entities = store_entities(engine, embed, entity_records(rows))  # 1E.4.3
+        print(f"postgres: {stored_chunks} chunks, {stored_entities} entity vectors")
+
+        run_verify(driver, engine)
+    finally:
+        driver.close()
+
+
+def run_verify(driver: Driver, engine: Engine) -> bool:
+    checks, counts = verify_load(driver, get_settings().neo4j_database, engine)
+    print("nodes:", dict(sorted(counts["nodes"].items())))
+    print("relationships:", dict(sorted(counts["relationships"].items())))
+    for check in checks:
+        print(f"  {'PASS' if check.ok else 'FAIL'}  {check.name}: {check.detail}")
+    return all(check.ok for check in checks)
 
 
 def main() -> None:
@@ -161,8 +248,15 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="print the cost estimate only")
     parser.add_argument("--max-chunks", type=int, default=None, help="only the first N chunks")
     parser.add_argument("--resolve", action="store_true", help="run entity resolution (1D)")
+    parser.add_argument("--load", action="store_true", help="resolve and load both stores (1E)")
+    parser.add_argument("--verify", action="store_true", help="cross-store checks only (1E.5)")
+    parser.add_argument(
+        "--reset", action="store_true", help="with --load: empty both stores first (1E.6.3)"
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
+    if args.reset and not args.load:
+        parser.error("--reset only works together with --load")
 
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
@@ -183,6 +277,16 @@ def main() -> None:
     cache = PostgresExtractionCache(engine)
 
     try:
+        ensure_schema_sync(engine, settings.embedding_dim)  # 1E.0 step 1: safe every run
+
+        if args.verify:
+            driver = open_neo4j()
+            try:
+                ok = run_verify(driver, engine)
+            finally:
+                driver.close()
+            raise SystemExit(0 if ok else 1)
+
         if args.dry_run:
             estimate = estimate_cost(
                 chunks,
@@ -204,8 +308,12 @@ def main() -> None:
 
         if not settings.openai_api_key:
             raise SystemExit("OPENAI_API_KEY is empty in .env")
+        client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
+        if args.load:
+            run_load(chunks, cache, engine, client, reset=args.reset)
+            return
         if args.resolve:
-            run_resolution(chunks, cache)
+            run_resolution(chunks, cache, client)
             return
         run_extraction(chunks, cache)
     finally:
