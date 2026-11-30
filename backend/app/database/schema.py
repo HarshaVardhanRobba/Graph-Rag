@@ -1,5 +1,4 @@
 from sqlalchemy import Engine
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 
 def _schema_statements(embedding_dim: int) -> list[str]:
@@ -69,15 +68,8 @@ def _schema_statements(embedding_dim: int) -> list[str]:
     ]
 
 
-async def ensure_schema(engine: AsyncEngine, embedding_dim: int) -> None:
-    """Create Postgres tables and HNSW cosine indexes if they do not exist."""
-    async with engine.begin() as conn:
-        for statement in _schema_statements(embedding_dim):
-            await conn.exec_driver_sql(statement)
-
-
 def ensure_schema_sync(engine: Engine, embedding_dim: int) -> None:
-    """Same as ensure_schema, for the synchronous ingestion CLI."""
+    """Create Postgres tables and HNSW cosine indexes if they do not exist. Safe every run."""
     with engine.begin() as conn:
         for statement in _schema_statements(embedding_dim):
             conn.exec_driver_sql(statement)
