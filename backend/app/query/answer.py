@@ -12,9 +12,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from openai import OpenAI
+from backend.app.gateway_client import ChatGateway, text_of
 
 logger = logging.getLogger(__name__)
+
+ANSWER_FEATURE, ANSWER_CLASS = "answer", "smart"  # the answer and its one repair
 
 ChunkFetcher = Callable[[list[str]], list[dict]]  # chunk ids -> passages (2D.2)
 
@@ -188,13 +190,13 @@ class GeneratedAnswer:
 
 
 def _complete(
-    client: OpenAI, model: str, messages: list[dict], max_tokens: int, temperature: float | None
+    gateway: ChatGateway, messages: list[dict], max_tokens: int, temperature: float | None
 ) -> str:
     optional = {} if temperature is None else {"temperature": temperature}
-    response = client.chat.completions.create(
-        model=model, max_completion_tokens=max_tokens, messages=messages, **optional
+    response = gateway.chat(
+        ANSWER_FEATURE, ANSWER_CLASS, messages, max_tokens=max_tokens, **optional
     )
-    return (response.choices[0].message.content or "").strip()
+    return text_of(response)
 
 
 def _repair_request(check: CitationCheck, allowed: set[str]) -> str:
@@ -216,8 +218,7 @@ def generate_answer(
     facts: list[dict],
     passages: list[dict],
     *,
-    client: OpenAI,
-    model: str,
+    gateway: ChatGateway,
     fetch_chunks: ChunkFetcher | None = None,
     max_tokens: int = 900,
     temperature: float | None = 0.0,
@@ -235,7 +236,7 @@ def generate_answer(
         {"role": "system", "content": ANSWER_SYSTEM},
         {"role": "user", "content": f"Question: {question}\n\nContext:\n{context.text}"},
     ]
-    answer = _complete(client, model, messages, max_tokens, temperature)
+    answer = _complete(gateway, messages, max_tokens, temperature)
     check = validate_citations(answer, context.allowed_ids)
     if check.ok:
         return GeneratedAnswer(answer, True, check.cited, context=context)
@@ -246,7 +247,7 @@ def generate_answer(
         {"role": "assistant", "content": answer},
         {"role": "user", "content": _repair_request(check, context.allowed_ids)},
     ]
-    answer = _complete(client, model, messages, max_tokens, temperature)
+    answer = _complete(gateway, messages, max_tokens, temperature)
     check = validate_citations(answer, context.allowed_ids)
     if check.ok:
         return GeneratedAnswer(answer, True, check.cited, repaired=True, context=context)

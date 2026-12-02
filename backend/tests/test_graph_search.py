@@ -1,6 +1,4 @@
-import json
 import re
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +12,7 @@ from backend.app.query.graph_search import (
     dedupe_facts,
     render_cypher,
 )
+from backend.tests.fakes import FakeGateway
 
 WRITE_CLAUSES = ("CREATE", "MERGE", "DELETE", "SET", "REMOVE", "DROP", "CALL")
 
@@ -121,22 +120,13 @@ def planner(template, mentions=None):
         "template": template,
         "mentions": [{"param": p, "name": n} for p, n in (mentions or {}).items()],
     }
-    call = SimpleNamespace(function=SimpleNamespace(arguments=json.dumps(payload)))
-    message = SimpleNamespace(tool_calls=[call])
-    return SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=lambda **_: SimpleNamespace(choices=[SimpleNamespace(message=message)])
-            )
-        )
-    )
+    return FakeGateway(payload)
 
 
 def search(store, client):
     return GraphSearch(
         store,
-        client=client,
-        planner_model="m",
+        gateway=client,
         planner_max_tokens=300,
         embed=embed,
         link_min_score=0.6,
@@ -203,16 +193,7 @@ def test_neighborhood_uses_the_linked_label():
     [
         (planner("none"), "none"),
         (planner("methods_on_dataset", {"dataset": "Unknown-Bench"}), "unlinked"),
-        (
-            SimpleNamespace(
-                chat=SimpleNamespace(
-                    completions=SimpleNamespace(
-                        create=lambda **_: (_ for _ in ()).throw(RuntimeError("down"))
-                    )
-                )
-            ),
-            "planner-error",
-        ),
+        (FakeGateway(RuntimeError("down")), "planner-error"),
     ],
 )
 def test_fallback_triggers(client, reason):

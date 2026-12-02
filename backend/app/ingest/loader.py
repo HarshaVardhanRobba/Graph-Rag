@@ -22,14 +22,16 @@ from sqlalchemy import Engine, create_engine
 
 from backend.app.database.schema import ensure_schema_sync
 from backend.app.embeddings import embed_texts
+from backend.app.gateway_client import GatewayClient
 from backend.app.ingest.chunking import chunk_paper, load_chunks, save_chunks
 from backend.app.ingest.extractor import (
+    EXTRACT_REQUEST_CLASS,
     ExtractionError,
     ModelConfig,
     PostgresExtractionCache,
     cache_key,
     estimate_cost,
-    extract_chunk,
+    extract_chunks,
 )
 from backend.app.ingest.fetch_arxiv import PAPERS_PATH, load_papers, save_papers
 from backend.app.ingest.graph_rows import build_graph_rows
@@ -65,43 +67,43 @@ Log = Callable[[str], None]  # where progress lines go: print, or an ingest job'
 logger = logging.getLogger("loader")
 
 
-def run_extraction(chunks: list[dict], cache: PostgresExtractionCache, log: Log = print) -> None:
+def run_extraction(
+    chunks: list[dict],
+    cache: PostgresExtractionCache,
+    log: Log = print,
+    gateway: GatewayClient | None = None,
+) -> None:
     settings = get_settings()
-    # max_retries: the SDK retries rate limits, timeouts and 5xx with backoff (1C.8.3).
-    client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
+    # Deferrable gateway jobs: the gateway retries, fails over and rate-limits (1C.8.3).
+    gateway = gateway or GatewayClient.from_settings(settings)
 
-    primary = ModelConfig(settings.extract_model, settings.extract_max_tokens, temperature=0.0)
+    primary = ModelConfig(EXTRACT_REQUEST_CLASS, settings.extract_max_tokens, temperature=0.0)
     fallback = (
-        # temperature=None: newer reasoning models may reject the parameter.
-        ModelConfig(
-            settings.extract_fallback_model,
-            settings.extract_fallback_max_tokens,
-            None,
-            api=settings.extract_fallback_api,
-            reasoning_effort=settings.extract_fallback_reasoning_effort,
-        )
-        if settings.extract_fallback_model
+        # temperature=None: the stronger models may reject the parameter.
+        ModelConfig(settings.extract_fallback_class, settings.extract_fallback_max_tokens, None)
+        if settings.extract_fallback_class
         else None
     )
-    log(f"primary={primary.name} fallback={fallback.name if fallback else 'none'}")
+    strong = fallback.request_class if fallback else "none"
+    log(f"primary={primary.request_class} fallback={strong}")
+
+    results = extract_chunks(
+        chunks,
+        runner=gateway,
+        cache=cache,
+        model=primary,
+        min_conf=settings.min_extract_conf,
+        fallback=fallback,
+        drop_ratio=settings.escalate_drop_ratio,
+        max_in_flight=settings.gateway_max_in_flight,
+    )
 
     ok, cached, escalated, failed = 0, 0, 0, []
     EXTRACTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
     with EXTRACTIONS_PATH.open("w", encoding="utf-8") as out:
-        for i, chunk in enumerate(chunks, start=1):
-            try:
-                result = extract_chunk(
-                    chunk["text"],
-                    client=client,
-                    cache=cache,
-                    model=primary,
-                    min_conf=settings.min_extract_conf,
-                    fallback=fallback,
-                    drop_ratio=settings.escalate_drop_ratio,
-                    paper_title=chunk.get("title", ""),
-                )
-            except ExtractionError as exc:  # 1C.8.2: one bad chunk never stops the run
-                logger.error("%s: %s", chunk["chunk_id"], exc)
+        for i, (chunk, result) in enumerate(zip(chunks, results, strict=True), start=1):
+            if isinstance(result, ExtractionError):  # 1C.8.2: one bad chunk never stops the run
+                logger.error("%s: %s", chunk["chunk_id"], result)
                 failed.append(chunk["chunk_id"])
                 continue
 
@@ -145,16 +147,25 @@ def load_cached_extractions(
 
 
 def run_resolution(
-    chunks: list[dict], cache: PostgresExtractionCache, client: OpenAI, log: Log = print
+    chunks: list[dict],
+    cache: PostgresExtractionCache,
+    client: OpenAI,
+    log: Log = print,
+    gateway: GatewayClient | None = None,
 ) -> tuple[dict[str, ChunkExtraction], Resolution]:
+    """`client` is OpenAI for embeddings only; the grey-zone judge goes through the gateway."""
     settings = get_settings()
-    extractions = load_cached_extractions(chunks, cache, settings.extract_model)
+    extractions = load_cached_extractions(chunks, cache, EXTRACT_REQUEST_CLASS)
     log(f"extractions: {len(extractions)}/{len(chunks)} chunks found in cache")
     mentions = collect_mentions(extractions.values())
 
     judge = (
-        LLMJudge(client, settings.resolve_model, settings.resolve_max_tokens)
-        if settings.resolve_model
+        LLMJudge(
+            gateway or GatewayClient.from_settings(settings),
+            settings.resolve_judge_class,
+            settings.resolve_max_tokens,
+        )
+        if settings.resolve_judge_class
         else None
     )
     resolution = resolve_mentions(
@@ -174,7 +185,8 @@ def run_resolution(
         f"{len(resolution.merges)} merges {dict(reasons)} -> {MERGES_PATH}"
     )
     log(
-        f"judge ({settings.resolve_model or 'off'}): {resolution.judge_calls} grey-zone pairs, "
+        f"judge ({settings.resolve_judge_class or 'off'}): "
+        f"{resolution.judge_calls} grey-zone pairs, "
         f"{resolution.judge_errors} errors"
     )
     if resolution.judge_errors:
@@ -286,7 +298,7 @@ def ingest_papers(
         ensure_schema_sync(engine, settings.embedding_dim)
         cache = PostgresExtractionCache(engine)
         keys = {
-            chunk["chunk_id"]: cache_key(chunk["text"], settings.extract_model, chunk["title"])
+            chunk["chunk_id"]: cache_key(chunk["text"], EXTRACT_REQUEST_CLASS, chunk["title"])
             for chunk in chunks
         }
         cached = cache.existing_keys(list(keys.values()))
@@ -294,6 +306,7 @@ def ingest_papers(
         if max_chunks is not None:
             to_extract = to_extract[:max_chunks]
         log(f"extraction: {len(to_extract)} chunks to extract, {len(cached)} already cached")
+        # OpenAI: embeddings only. Chat (extraction, judge) goes through the gateway.
         client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
         if to_extract:
             run_extraction(to_extract, cache, log)
@@ -356,7 +369,7 @@ def main() -> None:
             estimate = estimate_cost(
                 chunks,
                 cache=cache,
-                model=settings.extract_model,
+                model=EXTRACT_REQUEST_CLASS,
                 price_in_per_mtok=settings.extract_price_in_per_mtok,
                 price_out_per_mtok=settings.extract_price_out_per_mtok,
             )
@@ -364,15 +377,18 @@ def main() -> None:
                 print(f"{name:>18}: {value}")
             if estimate["usd"] is None:
                 print("set EXTRACT_PRICE_IN_PER_MTOK and EXTRACT_PRICE_OUT_PER_MTOK for dollars")
-            if settings.extract_fallback_model:
+            if settings.extract_fallback_class:
                 print(
-                    f"note: estimate covers {settings.extract_model} only; chunks escalated to "
-                    f"{settings.extract_fallback_model} cost extra"
+                    f"note: estimate covers class {EXTRACT_REQUEST_CLASS} only; chunks escalated "
+                    f"to class {settings.extract_fallback_class} cost extra"
                 )
             return
 
-        if not settings.openai_api_key:
+        if not settings.openai_api_key:  # embeddings (resolution, load)
             raise SystemExit("OPENAI_API_KEY is empty in .env")
+        if not settings.gateway_key and not (args.load or args.resolve):
+            raise SystemExit("GATEWAY_KEY is empty in .env")
+        # OpenAI: embeddings only. Chat (extraction, judge) goes through the gateway.
         client = OpenAI(api_key=settings.openai_api_key, max_retries=5, timeout=60.0)
         if args.load:
             run_load(chunks, cache, engine, client, reset=args.reset)

@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 from backend.app.query.answer import (
     REDIRECT_MARKER,
     build_context,
@@ -9,6 +7,7 @@ from backend.app.query.answer import (
     strip_citations,
     validate_citations,
 )
+from backend.tests.fakes import FakeGateway
 
 
 def fact(src, rel, dst, chunks, src_label="Method", dst_label="Method"):
@@ -95,20 +94,11 @@ def test_strip_keeps_sentences_and_valid_ids():
 # ---------------------------------------------------------------------------
 # 2E.1 / 2E.3 generate and repair
 # ---------------------------------------------------------------------------
-class FakeClient:
-    def __init__(self, *answers):
-        self.answers, self.requests = list(answers), []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        message = SimpleNamespace(content=self.answers.pop(0))
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-
-
 def run(*answers):
-    client = FakeClient(*answers)
-    result = generate_answer("q", [], [passage("2401.1:0")], client=client, model="m")
+    client = FakeGateway(*answers)
+    result = generate_answer("q", [], [passage("2401.1:0")], gateway=client)
+    # 2E: the answer and its repair are both "smart" calls with feature "answer"
+    assert {(r["feature"], r["request_class"]) for r in client.requests} == {("answer", "smart")}
     return result, client
 
 

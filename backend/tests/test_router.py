@@ -1,6 +1,3 @@
-import json
-from types import SimpleNamespace
-
 import pytest
 
 from backend.app.query import router
@@ -9,35 +6,14 @@ from backend.app.query.graph_search import GraphResult
 from backend.app.query.graphrag import NOTHING_FOUND, graphrag_answer
 from backend.app.query.router import CHITCHAT_FALLBACK, chitchat_answer, route_question
 from backend.app.settings import Settings
+from backend.tests.fakes import FakeGateway
 
-
-class FakeClient:
-    """Mimics client.chat.completions.create. Each queued item is a route payload (dict),
-    None (no tool call), a string (a plain chat reply) or an Exception to raise."""
-
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.requests = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        item = self.responses.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        if isinstance(item, str):
-            message = SimpleNamespace(content=item, tool_calls=None)
-        elif item is None:
-            message = SimpleNamespace(content="hello", tool_calls=None)
-        else:
-            call = SimpleNamespace(function=SimpleNamespace(arguments=json.dumps(item)))
-            message = SimpleNamespace(content=None, tool_calls=[call])
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+FakeClient = FakeGateway  # queued route payloads, replies or exceptions
 
 
 def route(*responses, min_confidence=0.6):
     client = FakeClient(*responses)
-    return route_question("q", client=client, model="m", min_confidence=min_confidence), client
+    return route_question("q", gateway=client, min_confidence=min_confidence), client
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +30,7 @@ def test_confident_route_is_kept_and_call_is_forced():
     }
     request = client.requests[0]
     assert request["tool_choice"]["function"]["name"] == router.ROUTER_TOOL_NAME
-    assert request["max_completion_tokens"] == 100
+    assert request["max_tokens"] == 100
     assert request["messages"][1] == {"role": "user", "content": "q"}  # question only
 
 
@@ -99,9 +75,9 @@ def test_router_failures_fall_back_to_both(bad):
 
 
 def test_chitchat_reply_and_its_fallback():
-    assert chitchat_answer("hi", client=FakeClient("Hello!"), model="m") == "Hello!"
+    assert chitchat_answer("hi", gateway=FakeClient("Hello!")) == "Hello!"
     broken = FakeClient(RuntimeError("down"))
-    assert chitchat_answer("hi", client=broken, model="m") == CHITCHAT_FALLBACK
+    assert chitchat_answer("hi", gateway=broken) == CHITCHAT_FALLBACK
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +104,7 @@ def answer(route_payload, *, facts=FACTS, passages=PASSAGES, extra=()):
     embed = Spy([0.1, 0.2])
     result = graphrag_answer(
         "q",
-        client=client,
+        gateway=client,
         settings=Settings(_env_file=None),
         embed_question=embed,
         vector_retrieve=vector,
@@ -189,7 +165,7 @@ def test_router_error_still_answers_through_both():
 def test_unbuilt_retrievers_mean_nothing_found():
     result = graphrag_answer(
         "q",
-        client=FakeClient({"route": "both", "confidence": 0.9}),
+        gateway=FakeClient({"route": "both", "confidence": 0.9}),
         settings=Settings(_env_file=None),
     )
     assert result.answer == NOTHING_FOUND
@@ -224,11 +200,11 @@ CHATTY = "Hey, I have important work. Can you explain GFM-RAG? Please cite sourc
 
 def test_router_returns_cleaned_search_query_and_falls_back_on_error():
     client = FakeClient({"route": "vector", "confidence": 0.9, "search_query": " GFM-RAG "})
-    result = route_question(CHATTY, client=client, model="m")
+    result = route_question(CHATTY, gateway=client)
     assert result["search_query"] == "GFM-RAG"
     assert "search_query" in router.ROUTER_TOOL["function"]["parameters"]["required"]
 
-    failed = route_question(CHATTY, client=FakeClient(RuntimeError("down")), model="m")
+    failed = route_question(CHATTY, gateway=FakeClient(RuntimeError("down")))
     assert failed["search_query"] == CHATTY
 
 
@@ -246,7 +222,7 @@ def test_retrieval_uses_search_query_and_answer_uses_question():
 
     result = graphrag_answer(
         CHATTY,
-        client=client,
+        gateway=client,
         settings=Settings(_env_file=None),
         embed_question=lambda q: embedded.append(q) or [0.1],
         vector_retrieve=lambda vector: PASSAGES,

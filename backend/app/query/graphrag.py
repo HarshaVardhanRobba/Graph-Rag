@@ -15,8 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from openai import OpenAI
-
+from backend.app.gateway_client import ChatGateway
 from backend.app.query.answer import GeneratedAnswer
 from backend.app.query.graph_search import GraphResult
 from backend.app.query.router import chitchat_answer, route_question
@@ -61,6 +60,8 @@ class AnswerResult:
     redirected: bool = False  # papers didn't cover it; answered a related question
     context_passages: list[dict] = field(default_factory=list)  # what the model saw
     latency_ms: dict[str, int] = field(default_factory=dict)  # per step, for the 2F log
+    # One record per gateway call: feature, request_class, provider, cost_usd (routing_log)
+    gateway_calls: list[dict] = field(default_factory=list)
 
 
 def _ms(start: float) -> int:
@@ -70,7 +71,7 @@ def _ms(start: float) -> int:
 def graphrag_answer(
     question: str,
     *,
-    client: OpenAI,
+    gateway: ChatGateway,
     settings: Settings | None = None,
     embed_question: QuestionEmbedder | None = None,
     vector_retrieve: VectorRetriever | None = None,
@@ -96,8 +97,7 @@ def graphrag_answer(
     step = time.perf_counter()
     routed = route_question(
         question,
-        client=client,
-        model=settings.router_model,
+        gateway=gateway,
         min_confidence=settings.router_min_confidence,
         max_tokens=settings.router_max_tokens,
     )
@@ -121,8 +121,7 @@ def graphrag_answer(
         step = time.perf_counter()
         result.answer = chitchat_answer(
             question,
-            client=client,
-            model=settings.router_model,
+            gateway=gateway,
             max_tokens=settings.chitchat_max_tokens,
         )
         result.latency_ms["chitchat"] = _ms(step)

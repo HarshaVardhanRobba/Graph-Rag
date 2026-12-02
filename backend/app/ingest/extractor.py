@@ -1,7 +1,7 @@
 """Parse one chunk of text into a validated, cleaned ChunkExtraction.
 
 This is the only place in ingestion that spends LLM money, so every call goes
-through the Postgres cache first.
+through the Postgres cache first. Calls are deferrable gateway jobs (class "bulk").
 """
 
 import hashlib
@@ -9,9 +9,8 @@ import json
 import logging
 from collections import Counter
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Protocol
 
-from openai import OpenAI
 from pydantic import ValidationError
 from sqlalchemy import Engine, text
 
@@ -122,6 +121,8 @@ def build_user_message(
 def cache_key(chunk_text: str, model: str, paper_title: str = "") -> str:
     """SHA-256 of ontology version | model | paper title | chunk text (1C.2.1).
 
+    `model` is the gateway request class ("bulk"): the gateway picks the real model.
+
     The title is part of the model's input, so it is part of the key: the same text under
     a different paper can produce a different extraction.
     """
@@ -179,110 +180,161 @@ class PostgresExtractionCache:
 
 
 # ---------------------------------------------------------------------------
-# 1C.4 Forced tool call
+# 1C.4 Forced tool call, sent to the gateway as a deferrable job
 # ---------------------------------------------------------------------------
+EXTRACT_FEATURE = "kg-extraction"
+EXTRACT_REQUEST_CLASS = "bulk"  # the gateway picks the model; the cache key uses this
+
+# OpenAI tool format, same JSON schema as the ontology defines.
+GATEWAY_TOOL: dict = {
+    "type": "function",
+    "function": {
+        "name": EXTRACTION_TOOL["function"]["name"],
+        "description": EXTRACTION_TOOL["function"]["description"],
+        "parameters": EXTRACTION_SCHEMA,
+    },
+}
+GATEWAY_TOOL_CHOICE: dict = {"type": "function", "function": {"name": EXTRACTION_TOOL_NAME}}
+
+
 class MissingToolCallError(Exception):
     pass
 
 
+class JobRunner(Protocol):
+    """GatewayClient.submit_and_wait_many: tests pass a fake with the same method."""
+
+    def submit_and_wait_many(
+        self, jobs: list[dict], max_in_flight: int = 20
+    ) -> list[dict | Exception]: ...
+
+
 @dataclass(frozen=True)
 class ModelConfig:
-    """One model's call settings. Newer reasoning models may reject `temperature`,
-    and spend part of max_tokens on hidden reasoning, so both are per model."""
+    """One extraction setup: which gateway request class, and its token budget."""
 
-    name: str
+    request_class: str = "bulk"
     max_tokens: int = 1500
     temperature: float | None = 0.0
-    # "chat" = Chat Completions. "responses" = the Responses API, needed by reasoning models
-    # such as gpt-6.2-sol, which reject forced function tools on Chat Completions.
-    api: Literal["chat", "responses"] = "chat"
-    reasoning_effort: str | None = None  # responses API only, e.g. "low"
 
 
-def _call_responses_api(client: OpenAI, model: ModelConfig, user_message: str) -> str:
-    function = EXTRACTION_TOOL["function"]
-    tool = {
-        "type": "function",
-        "name": function["name"],
-        "description": function["description"],
-        "parameters": function["parameters"],
-        "strict": True,
-    }
-    optional = {"reasoning": {"effort": model.reasoning_effort}} if model.reasoning_effort else {}
-    response = client.responses.create(
-        model=model.name,
-        max_output_tokens=model.max_tokens,
-        instructions=SYSTEM_PROMPT,
-        input=user_message,
-        tools=[tool],
-        tool_choice={"type": "function", "name": EXTRACTION_TOOL_NAME},
-        **optional,
-    )
-    calls = [item for item in response.output if item.type == "function_call"]
-    if not calls:
-        raise MissingToolCallError("The model did not call the extraction tool.")
-    return calls[0].arguments
+def doc_hash(chunk_text: str, paper_title: str = "") -> str:
+    """Hash of exactly what the model is sent (title + chunk): new content, new job key."""
+    return hashlib.sha256(f"{paper_title}\n{chunk_text}".encode()).hexdigest()[:16]
 
 
-def call_model(client: OpenAI, model: ModelConfig, user_message: str) -> str:
-    """Return the JSON arguments of the forced tool call."""
-    if model.api == "responses":
-        return _call_responses_api(client, model, user_message)
+def idempotency_key(chunk_text: str, chunk_id: str, paper_title: str = "") -> str:
+    return f"{doc_hash(chunk_text, paper_title)}:{chunk_id}:{ONTOLOGY_VERSION}"
+
+
+def build_job(model: ModelConfig, user_message: str, key: str) -> dict:
     optional = {} if model.temperature is None else {"temperature": model.temperature}
-    response = client.chat.completions.create(
-        model=model.name,
-        max_completion_tokens=model.max_tokens,
-        messages=[
+    return {
+        "feature": EXTRACT_FEATURE,
+        "request_class": model.request_class,
+        "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_message},
         ],
-        tools=[EXTRACTION_TOOL],
-        tool_choice={"type": "function", "function": {"name": EXTRACTION_TOOL_NAME}},
+        "idempotency_key": key,
+        "max_tokens": model.max_tokens,
+        "tools": [GATEWAY_TOOL],
+        "tool_choice": GATEWAY_TOOL_CHOICE,
         **optional,
-    )
-    if response.usage:
-        logger.debug(
-            "%s tokens in=%s out=%s",
-            model.name,
-            response.usage.prompt_tokens,
-            response.usage.completion_tokens,
-        )
-    tool_calls = response.choices[0].message.tool_calls
+    }
+
+
+def tool_call_arguments(job: dict) -> tuple[str, str]:
+    """(JSON arguments of the forced tool call, model that answered) from a finished job."""
+    completion = job["result"]
+    tool_calls = completion["choices"][0]["message"].get("tool_calls") or []
     if not tool_calls:
         raise MissingToolCallError("The model did not call the extraction tool.")
-    return tool_calls[0].function.arguments
+    return tool_calls[0]["function"]["arguments"], completion.get("model") or ""
 
 
 # ---------------------------------------------------------------------------
-# 1C.5 - 1C.6 Attempts with one model: call, validate, retry, clean
+# 1C.5 - 1C.6 Attempts with one request class: submit, validate, retry, clean
 # ---------------------------------------------------------------------------
 def _item_count(extraction: ChunkExtraction) -> int:
     return len(extraction.entities) + len(extraction.relations) + len(extraction.paper_links)
 
 
-def _extract_with(
-    chunk_text: str, client: OpenAI, model: ModelConfig, min_conf: float, paper_title: str = ""
-) -> tuple[ChunkExtraction, Counter[str], int]:
-    """Up to 1 + MAX_RETRIES attempts. Returns (cleaned, drop reasons, raw item count)."""
-    error_hint: str | None = None
-    last_error: Exception | None = None
+@dataclass
+class _Attempted:
+    """One chunk's outcome from _extract_round: a cleaned answer, or the error."""
+
+    cleaned: ChunkExtraction | None = None
+    dropped: Counter[str] | None = None
+    raw_count: int = 0
+    model: str = ""
+    error: ExtractionError | None = None
+
+
+def _extract_round(
+    chunks: list[dict],
+    runner: JobRunner,
+    model: ModelConfig,
+    min_conf: float,
+    key_suffix: str = "",
+    max_in_flight: int = 20,
+) -> list[_Attempted]:
+    """Up to 1 + MAX_RETRIES attempts per chunk; each attempt sends all pending chunks as
+    one batch of jobs. Each chunk is {"text", "chunk_id", "title"?}. Input order kept."""
+    outcomes = [_Attempted() for _ in chunks]
+    hints: list[str | None] = [None] * len(chunks)
+    errors: list[Exception | None] = [None] * len(chunks)
+    pending = list(range(len(chunks)))
     for attempt in range(1 + MAX_RETRIES):
-        try:
-            message = build_user_message(chunk_text, error_hint, paper_title)
-            arguments = call_model(client, model, message)
-            raw = ChunkExtraction.model_validate_json(arguments)  # 1C.5.1
-        except (ValidationError, MissingToolCallError) as exc:  # 1C.5.2
-            last_error = exc
-            error_hint = str(exc)[:ERROR_HINT_CHARS]
-            logger.warning("%s attempt %d failed: %s", model.name, attempt + 1, error_hint)
-            continue
+        if not pending:
+            break
+        jobs = []
+        for i in pending:
+            chunk = chunks[i]
+            title = chunk.get("title", "")
+            # A retry carries the error hint, so it is a new request: it needs a new key.
+            key = idempotency_key(chunk["text"], chunk["chunk_id"], title) + key_suffix
+            if attempt:
+                key += f":retry{attempt}"
+            message = build_user_message(chunk["text"], hints[i], title)
+            jobs.append(build_job(model, message, key))
+        results = runner.submit_and_wait_many(jobs, max_in_flight=max_in_flight)
 
-        cleaned, dropped = clean_extraction(raw, min_conf=min_conf)  # 1C.6
-        if dropped:
-            logger.info("%s dropped %s", model.name, dict(dropped))
-        return cleaned, dropped, _item_count(raw)
+        retry = []
+        for i, job in zip(pending, results, strict=True):
+            chunk_id = chunks[i]["chunk_id"]
+            if isinstance(job, Exception):  # failed, dead, 400: the gateway gave up on it
+                errors[i] = job
+                logger.warning("%s %s job failed: %s", chunk_id, model.request_class, job)
+                continue
+            try:
+                arguments, used_model = tool_call_arguments(job)
+                raw = ChunkExtraction.model_validate_json(arguments)  # 1C.5.1
+            except (ValidationError, MissingToolCallError) as exc:  # 1C.5.2
+                errors[i] = exc
+                hints[i] = str(exc)[:ERROR_HINT_CHARS]
+                logger.warning(
+                    "%s %s attempt %d failed: %s",
+                    chunk_id,
+                    model.request_class,
+                    attempt + 1,
+                    hints[i],
+                )
+                retry.append(i)
+                continue
 
-    raise ExtractionError(f"{model.name} failed after {1 + MAX_RETRIES} attempts: {last_error}")
+            cleaned, dropped = clean_extraction(raw, min_conf=min_conf)  # 1C.6
+            if dropped:
+                logger.info("%s %s dropped %s", chunk_id, model.request_class, dict(dropped))
+            outcomes[i] = _Attempted(cleaned, dropped, _item_count(raw), used_model)
+        pending = retry
+
+    for i, outcome in enumerate(outcomes):
+        if outcome.cleaned is None:
+            outcome.error = ExtractionError(
+                f"{model.request_class} failed after {1 + MAX_RETRIES} attempts: {errors[i]}"
+            )
+    return outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -308,54 +360,108 @@ class ExtractionResult:
 
 
 # ---------------------------------------------------------------------------
-# 1C.2 - 1C.8 The whole flow for one chunk
+# 1C.2 - 1C.8 The whole flow, for a batch of chunks
 # ---------------------------------------------------------------------------
+def extract_chunks(
+    chunks: list[dict],
+    *,
+    runner: JobRunner,
+    cache: ExtractionCache,
+    model: ModelConfig,
+    min_conf: float,
+    fallback: ModelConfig | None = None,
+    drop_ratio: float = 0.5,
+    max_in_flight: int = 20,
+) -> list[ExtractionResult | ExtractionError]:
+    """Each chunk is {"text", "chunk_id", "title"?}. Results in input order; a chunk that
+    failed every attempt gets its ExtractionError instead (1C.8.2: it never stops the run).
+
+    The cache is checked BEFORE anything is submitted and written only AFTER validation and
+    cleaning. The key uses the request class, not a model: the gateway picks the model, and
+    the cache row's `model` column records the one that actually answered, for auditing.
+    """
+    results: list[ExtractionResult | ExtractionError | None] = [None] * len(chunks)
+    keys = [cache_key(c["text"], model.request_class, c.get("title", "")) for c in chunks]
+
+    todo: list[int] = []
+    for i, key in enumerate(keys):
+        cached = cache.get(key)  # 1C.2.2
+        if cached is not None:
+            results[i] = ExtractionResult(cached, from_cache=True)
+        else:
+            todo.append(i)
+    if not todo:
+        return results  # type: ignore[return-value]
+
+    primary = _extract_round(
+        [chunks[i] for i in todo], runner, model, min_conf, max_in_flight=max_in_flight
+    )
+    escalate: list[int] = []  # positions in `todo`
+    for n, (i, outcome) in enumerate(zip(todo, primary, strict=True)):
+        if outcome.error is not None:
+            if fallback is None:
+                results[i] = outcome.error  # 1C.8.1
+            else:
+                logger.info("escalating %s: every attempt failed", chunks[i]["chunk_id"])
+                escalate.append(n)
+            continue
+        assert outcome.cleaned is not None and outcome.dropped is not None
+        if fallback is None or not is_difficult(outcome.dropped, outcome.raw_count, drop_ratio):
+            cache.put(keys[i], outcome.model, outcome.cleaned)  # 1C.7.1
+            results[i] = ExtractionResult(outcome.cleaned)
+        else:
+            logger.info("escalating %s: dropped %s", chunks[i]["chunk_id"], dict(outcome.dropped))
+            escalate.append(n)
+
+    if escalate and fallback is not None:
+        strong = _extract_round(
+            [chunks[todo[n]] for n in escalate],
+            runner,
+            fallback,
+            min_conf,
+            key_suffix=f":{fallback.request_class}",  # different request: different key
+            max_in_flight=max_in_flight,
+        )
+        for n, outcome in zip(escalate, strong, strict=True):
+            i, cheap = todo[n], primary[n]
+            if outcome.cleaned is not None:
+                cache.put(keys[i], outcome.model, outcome.cleaned)
+                results[i] = ExtractionResult(outcome.cleaned, escalated=True)
+            elif cheap.cleaned is not None:  # strong class failed: keep the cheap answer
+                logger.warning("fallback failed for %s: %s", chunks[i]["chunk_id"], outcome.error)
+                cache.put(keys[i], cheap.model, cheap.cleaned)
+                results[i] = ExtractionResult(cheap.cleaned)
+            else:  # both failed
+                results[i] = outcome.error
+
+    return results  # type: ignore[return-value]
+
+
 def extract_chunk(
     chunk_text: str,
     *,
-    client: OpenAI,
+    runner: JobRunner,
     cache: ExtractionCache,
     model: ModelConfig,
     min_conf: float,
     fallback: ModelConfig | None = None,
     drop_ratio: float = 0.5,
     paper_title: str = "",
+    chunk_id: str = "chunk",
 ) -> ExtractionResult:
-    # The key uses the primary model: it means "this chunk under this extraction setup".
-    # The cache row's `model` column records which model actually produced the result.
-    key = cache_key(chunk_text, model.name, paper_title)
-
-    cached = cache.get(key)  # 1C.2.2
-    if cached is not None:
-        return ExtractionResult(cached, from_cache=True)
-
-    primary: ChunkExtraction | None = None
-    try:
-        primary, dropped, raw_count = _extract_with(
-            chunk_text, client, model, min_conf, paper_title
-        )
-        if fallback is None or not is_difficult(dropped, raw_count, drop_ratio):
-            cache.put(key, model.name, primary)  # 1C.7.1: only after validation + cleaning
-            return ExtractionResult(primary)
-        logger.info("escalating to %s: cleaning dropped %s", fallback.name, dict(dropped))
-    except ExtractionError:
-        if fallback is None:
-            raise  # 1C.8.1
-        logger.info("escalating to %s: %s failed every attempt", fallback.name, model.name)
-
-    try:
-        strong, _, _ = _extract_with(chunk_text, client, fallback, min_conf, paper_title)
-    except Exception as exc:  # any fallback failure (API error included) keeps the cheap answer
-        logger.warning("fallback %s failed: %s", fallback.name, exc)
-        if primary is None:
-            if not isinstance(exc, ExtractionError):
-                raise ExtractionError(f"fallback {fallback.name} failed: {exc}") from exc
-            raise  # both models failed
-        cache.put(key, model.name, primary)  # strong model failed: keep the cheap answer
-        return ExtractionResult(primary)
-
-    cache.put(key, fallback.name, strong)
-    return ExtractionResult(strong, escalated=True)
+    """One chunk through extract_chunks. Raises ExtractionError when every attempt failed."""
+    [result] = extract_chunks(
+        [{"text": chunk_text, "chunk_id": chunk_id, "title": paper_title}],
+        runner=runner,
+        cache=cache,
+        model=model,
+        min_conf=min_conf,
+        fallback=fallback,
+        drop_ratio=drop_ratio,
+    )
+    if isinstance(result, ExtractionError):
+        raise result
+    return result
 
 
 # ---------------------------------------------------------------------------
