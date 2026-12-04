@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 import httpx
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8002")
 API_KEY = os.getenv("API_KEY") or None  # sent as X-API-Key when the API requires one
 
 GET_TIMEOUT = 30.0

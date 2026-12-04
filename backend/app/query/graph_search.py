@@ -14,12 +14,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from openai import OpenAI
 from pydantic import BaseModel
 
+from backend.app.gateway_client import ChatGateway, GatewayUnavailable, tool_arguments
 from backend.app.ontology import LLM_NODE_TYPES, NODE_TYPES, normalize_name
 
 logger = logging.getLogger(__name__)
+
+PLANNER_FEATURE, PLANNER_CLASS = "graph-plan", "fast"
 
 # ---------------------------------------------------------------------------
 # 2C.1.3 Templates. "params" maps each parameter to its node type (None = any type).
@@ -202,23 +204,24 @@ class Plan(BaseModel):
     mentions: dict[str, str]  # 2C.1.4: param -> name as written
 
 
-def plan_question(question: str, *, client: OpenAI, model: str, max_tokens: int) -> Plan:
+def plan_question(question: str, *, gateway: ChatGateway, max_tokens: int) -> Plan:
     """Raises on any failure; the caller falls back (2C.8.2)."""
-    response = client.chat.completions.create(
-        model=model,
-        max_completion_tokens=max_tokens,
-        temperature=0,
-        messages=[
+    response = gateway.chat(
+        PLANNER_FEATURE,
+        PLANNER_CLASS,
+        [
             {"role": "system", "content": PLANNER_SYSTEM},
             {"role": "user", "content": question},
         ],
+        max_tokens=max_tokens,
+        temperature=0,
         tools=[PLANNER_TOOL],
         tool_choice={"type": "function", "function": {"name": PLANNER_TOOL_NAME}},
     )
-    tool_calls = response.choices[0].message.tool_calls
-    if not tool_calls:
+    arguments = tool_arguments(response)
+    if arguments is None:
         raise ValueError("planner returned no tool call")
-    raw = json.loads(tool_calls[0].function.arguments)
+    raw = json.loads(arguments)
     if raw["template"] not in (*TEMPLATES, NO_TEMPLATE):
         raise ValueError(f"unknown template {raw['template']!r}")
     mentions = {m["param"]: m["name"].strip() for m in raw.get("mentions", []) if m["name"]}
@@ -388,8 +391,7 @@ class GraphSearch:
         self,
         store: GraphStore,
         *,
-        client: OpenAI,
-        planner_model: str,
+        gateway: ChatGateway,
         planner_max_tokens: int,
         embed: Callable[[list[str]], list[list[float]]],
         link_min_score: float = 0.9,
@@ -400,8 +402,7 @@ class GraphSearch:
         top_k: int = 5,
     ) -> None:
         self.store = store
-        self.client = client
-        self.planner_model = planner_model
+        self.gateway = gateway
         self.planner_max_tokens = planner_max_tokens
         self.linker = Linker(store, embed, link_min_score)
         self.link_min_score = link_min_score
@@ -424,10 +425,11 @@ class GraphSearch:
         try:
             plan = plan_question(
                 question,
-                client=self.client,
-                model=self.planner_model,
+                gateway=self.gateway,
                 max_tokens=self.planner_max_tokens,
             )
+        except GatewayUnavailable:
+            raise  # the answer call would fail too: let /ask return 503
         except Exception as exc:  # 2C.8.2: a failed plan goes to the fallback
             logger.warning("planner failed: %s", exc)
             result.planner_error = str(exc)

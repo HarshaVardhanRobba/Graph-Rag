@@ -1,5 +1,4 @@
 from functools import lru_cache
-from typing import Literal
 from urllib.parse import quote
 
 from pydantic import model_validator
@@ -25,16 +24,19 @@ class Settings(BaseSettings):
     app_name: str = "graph-rag"
     log_level: str = "INFO"
 
-    # LLM providers
+    # LLM gateway: every chat call goes through it, and the gateway picks the model.
+    # Callers name a request class instead: "fast", "smart" or "bulk".
+    gateway_url: str = "http://localhost:8000/v1"
+    gateway_key: str | None = None  # this project's key (tenant "graph-rag")
+    gateway_timeout_s: float = 60.0
+    gateway_job_poll_s: float = 2.0
+    gateway_job_timeout_s: float = 1800.0
+    gateway_max_in_flight: int = 20  # ingestion jobs submitted at once
+
+    # OpenAI: embeddings ONLY (the gateway handles chat, not embeddings).
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4o"
     openai_embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = 1536
-
-    # OpenAI models (router / extractor use GPT-4o-mini, answers use GPT-4o-mini)
-    router_model: str = "gpt-4o-mini"
-    extract_model: str = "gpt-4o-mini"
-    answer_model: str = "gpt-4o-mini"
 
     # Routing (Part 2A): below router_min_confidence the route becomes "both"
     router_min_confidence: float = 0.6
@@ -48,7 +50,6 @@ class Settings(BaseSettings):
     vector_min_score: float | None = None  # optional cosine cutoff; unset = always top_k
 
     # Graph retrieval (Part 2C)
-    planner_model: str | None = None  # unset = router_model
     planner_max_tokens: int = 300
     graph_hops: int = 2  # default hops; always clamped to 1-3
     # 2C.2.3. 0.9, not the spec's 0.6: measured, 'Self-RAG' (not in the graph) linked to
@@ -82,19 +83,17 @@ class Settings(BaseSettings):
     extract_price_in_per_mtok: float | None = None
     extract_price_out_per_mtok: float | None = None
 
-    # Escalation: hard chunks go to a stronger model (unset = no escalation)
-    extract_fallback_model: str | None = None
+    # Escalation: hard chunks are re-extracted with a stronger request class
+    # (unset = no escalation; "smart" = the gateway's stronger models).
+    extract_fallback_class: str | None = None
     extract_fallback_max_tokens: int = 4000
-    # gpt-6.2-sol rejects forced function tools on Chat Completions (any reasoning_effort),
-    # so the fallback goes through the Responses API.
-    extract_fallback_api: Literal["chat", "responses"] = "responses"
-    extract_fallback_reasoning_effort: str | None = "low"
     escalate_drop_ratio: float = 0.5
 
     # Entity resolution (Part 1D)
     # similarity >= resolve_threshold: merge; resolve_grey_low <= similarity < threshold: ask
-    # resolve_model (unset = never merge in the grey zone); below resolve_grey_low: separate.
-    resolve_model: str | None = None
+    # the judge, a gateway call with this request class (unset = never merge in the grey
+    # zone); below resolve_grey_low: separate.
+    resolve_judge_class: str | None = None
     resolve_grey_low: float = 0.80
     resolve_max_tokens: int = 2000
     # 0.95, not the spec's 0.90: on the first corpus every 0.90-0.92 auto-merge was wrong

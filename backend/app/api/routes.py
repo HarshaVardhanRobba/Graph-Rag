@@ -1,7 +1,7 @@
 """3A.3 - 3A.5: the endpoints. A thin layer: validate input, call the pipeline, shape output.
 
 Endpoints are plain `def`: FastAPI runs them in a thread pool, which suits the synchronous
-pipeline (OpenAI, SQLAlchemy and Neo4j clients are all sync here).
+pipeline (gateway, OpenAI, SQLAlchemy and Neo4j clients are all sync here).
 """
 
 import logging
@@ -23,6 +23,7 @@ from backend.app.api.models import (
     QuestionRequest,
     QuestionResponse,
 )
+from backend.app.gateway_client import GatewayUnavailable
 from backend.app.ingest.fetch_arxiv import fetch_papers
 from backend.app.ingest.loader import ingest_papers
 from backend.app.ingest.verify import graph_counts
@@ -252,6 +253,13 @@ def ask(body: QuestionRequest, pipeline: Pipeline, settings: SettingsDep) -> Que
         result = pipeline.answer(
             body.question, top_k=body.top_k, hops=body.hops, verbose=body.verbose
         )
+    except GatewayUnavailable as exc:
+        logger.warning("ask: LLM gateway unavailable: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="The LLM gateway is unavailable right now. Please try again shortly.",
+            headers={"Retry-After": "10"},
+        ) from exc
     except Exception as exc:
         raise _internal_error(settings, exc) from exc
 

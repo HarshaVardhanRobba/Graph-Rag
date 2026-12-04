@@ -67,7 +67,8 @@ services:
     restart: unless-stopped
 
     ports:
-      - "127.0.0.1:8000:8000"
+      # 8002 on the host: the LLM gateway owns 8000. Inside Docker the API still listens on 8000.
+      - "127.0.0.1:8002:8000"
 
     env_file:
       - .env
@@ -84,6 +85,8 @@ services:
       NEO4J_USERNAME: neo4j
       # Browsers reach the UI at localhost:8501; the UI itself calls the API server-side.
       CORS_ORIGINS: '["http://localhost:8501"]'
+      # LLM gateway, reached by service name over the shared llm-net network.
+      GATEWAY_URL: http://gateway:8000/v1
 
     # data/ holds papers.jsonl and chunks.jsonl: POST /ingest adds to the same corpus
     # the loader CLI uses, and it survives container rebuilds.
@@ -109,6 +112,7 @@ services:
 
     networks:
       - graph-rag-network
+      - llm-net   # only the backend calls the LLM gateway; databases and UI stay private
 
   frontend:
     build:
@@ -158,3 +162,7 @@ networks:
   graph-rag-network:
     name: graph-rag-network
     driver: bridge
+
+  # Shared with the LLM gateway. Create it once: docker network create llm-net
+  llm-net:
+    external: true

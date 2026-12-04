@@ -1,7 +1,6 @@
 import json
 import math
 from collections import Counter
-from types import SimpleNamespace
 
 from backend.app.embeddings import unit
 from backend.app.ingest.resolve import (
@@ -13,6 +12,7 @@ from backend.app.ingest.resolve import (
     write_merges,
 )
 from backend.app.ontology import ChunkExtraction, Entity
+from backend.tests.fakes import FakeGateway
 
 
 def vec(angle_degrees: float) -> list[float]:
@@ -167,25 +167,19 @@ def test_aliases_and_merge_log(tmp_path):
 
 
 def test_llm_judge_parses_answer_and_caches(tmp_path):
-    requests = []
-
-    def create(**kwargs):
-        requests.append(kwargs)
-        content = json.dumps({"same": True, "reason": "acronym"})
-        message = SimpleNamespace(content=content)
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = FakeGateway(json.dumps({"same": True, "reason": "acronym"}))
+    requests = client.requests
     cache_path = tmp_path / "judgements.json"
-    judge = LLMJudge(client, "strong", cache_path=cache_path)
+    judge = LLMJudge(client, "smart", cache_path=cache_path)
 
     assert judge("Method", "RAG", "Retrieval-Augmented Generation") is True
     assert judge("Method", "Retrieval-Augmented Generation", "RAG") is True  # same pair
     assert len(requests) == 1
     assert "temperature" not in requests[0]
     assert requests[0]["response_format"]["type"] == "json_schema"
+    assert requests[0]["feature"] == "entity-resolution"
 
-    reloaded = LLMJudge(client, "strong", cache_path=cache_path)  # cache survives re-runs
+    reloaded = LLMJudge(client, "smart", cache_path=cache_path)  # cache survives re-runs
     assert reloaded("Method", "RAG", "Retrieval-Augmented Generation") is True
     assert len(requests) == 1
 

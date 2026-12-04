@@ -41,7 +41,8 @@ def _schema_statements(embedding_dim: int) -> list[str]:
             ON entity_vectors USING hnsw (embedding vector_cosine_ops)
             WITH (m = 16, ef_construction = 64)
         """,
-        # Key = hash(ontology_version, model, text).
+        # Key = hash(ontology_version, request class, title, text). `model` records the
+        # model the gateway actually used, for auditing.
         """
         CREATE TABLE IF NOT EXISTS extraction_cache (
             cache_key        TEXT PRIMARY KEY,
@@ -65,6 +66,11 @@ def _schema_statements(embedding_dim: int) -> list[str]:
         )
         """,
         "CREATE INDEX IF NOT EXISTS routing_log_created_at_idx ON routing_log (created_at)",
+        # Step 6C: which gateway provider(s) answered and what the question cost, from the
+        # X-Gateway-Provider / X-Gateway-Cost-USD headers (Phase 4: cost per question by
+        # provider). ALTER, so databases created before these columns get them too.
+        "ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS gateway_provider TEXT",
+        "ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS gateway_cost_usd NUMERIC(12, 6)",
     ]
 
 

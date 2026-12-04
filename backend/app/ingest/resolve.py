@@ -18,9 +18,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from openai import OpenAI
-
 from backend.app.embeddings import dot
+from backend.app.gateway_client import ChatGateway, text_of
 from backend.app.ontology import LLM_NODE_TYPES, ChunkExtraction, normalize_name
 
 logger = logging.getLogger(__name__)
@@ -218,18 +217,22 @@ JUDGE_SCHEMA = {
 }
 
 
+JUDGE_FEATURE = "entity-resolution"
+
+
 class LLMJudge:
-    """Callable judge with a small on-disk cache, so re-runs don't pay for the same pair."""
+    """Callable judge with a small on-disk cache, so re-runs don't pay for the same pair.
+    Asks through the gateway; `request_class` replaces the model name in the cache key."""
 
     def __init__(
         self,
-        client: OpenAI,
-        model: str,
+        gateway: ChatGateway,
+        request_class: str,
         max_tokens: int = 2000,
         cache_path: Path | None = JUDGE_CACHE_PATH,
     ) -> None:
-        self.client = client
-        self.model = model
+        self.gateway = gateway
+        self.model = request_class
         self.max_tokens = max_tokens
         self.cache_path = cache_path
         self.cache: dict[str, dict] = {}
@@ -253,9 +256,10 @@ class LLMJudge:
 
     def _ask(self, node_type: str, name: str, canonical: str) -> dict:
         # No temperature: newer reasoning models may reject it.
-        response = self.client.chat.completions.create(
-            model=self.model,
-            max_completion_tokens=self.max_tokens,
+        response = self.gateway.chat(
+            JUDGE_FEATURE,
+            self.model,
+            max_tokens=self.max_tokens,
             messages=[
                 {"role": "system", "content": JUDGE_SYSTEM},
                 {
@@ -269,7 +273,7 @@ class LLMJudge:
                 "json_schema": {"name": "same_entity", "strict": True, "schema": JUDGE_SCHEMA},
             },
         )
-        answer = json.loads(response.choices[0].message.content or "")
+        answer = json.loads(text_of(response) or "")
         logger.info("judge %s %r vs %r: %s", node_type, name, canonical, answer)
         return {"same": bool(answer["same"]), "reason": str(answer.get("reason", ""))}
 

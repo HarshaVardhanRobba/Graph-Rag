@@ -9,10 +9,14 @@ import json
 import logging
 from typing import Literal, TypedDict
 
-from openai import OpenAI
 from pydantic import BaseModel, Field
 
+from backend.app.gateway_client import ChatGateway, GatewayUnavailable, text_of, tool_arguments
+
 logger = logging.getLogger(__name__)
+
+ROUTER_FEATURE, ROUTER_CLASS = "query-router", "fast"
+CHITCHAT_FEATURE, CHITCHAT_CLASS = "chitchat", "fast"
 
 Route = Literal["chitchat", "vector", "graph", "both"]
 ROUTES: tuple[str, ...] = ("chitchat", "vector", "graph", "both")
@@ -89,29 +93,31 @@ class RouteResult(TypedDict):
 def route_question(
     question: str,
     *,
-    client: OpenAI,
-    model: str,
+    gateway: ChatGateway,
     min_confidence: float = 0.6,
     max_tokens: int = 100,
 ) -> RouteResult:
     """2A.1.1: sees the question only, no chat history."""
     try:
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=max_tokens,
-            temperature=0,
-            messages=[
+        response = gateway.chat(
+            ROUTER_FEATURE,
+            ROUTER_CLASS,
+            [
                 {"role": "system", "content": ROUTER_SYSTEM},
                 {"role": "user", "content": question},
             ],
+            max_tokens=max_tokens,
+            temperature=0,
             tools=[ROUTER_TOOL],
             tool_choice={"type": "function", "function": {"name": ROUTER_TOOL_NAME}},
         )
-        tool_calls = response.choices[0].message.tool_calls
-        if not tool_calls:  # 2A.6.2: no tool call is an error, not a crash
+        arguments = tool_arguments(response)
+        if arguments is None:  # 2A.6.2: no tool call is an error, not a crash
             raise ValueError("router returned no tool call")
-        decision = RouteDecision.model_validate(json.loads(tool_calls[0].function.arguments))
-    except Exception as exc:  # 2A.6.3: any failure -> "both", confidence 0
+        decision = RouteDecision.model_validate(json.loads(arguments))
+    except GatewayUnavailable:
+        raise  # the gateway is down: nothing after routing could run either (/ask -> 503)
+    except Exception as exc:  # 2A.6.3: any other failure -> "both", confidence 0
         logger.warning("routing failed, using %r: %s", SAFE_ROUTE, exc)
         return {
             "route": SAFE_ROUTE,
@@ -159,17 +165,18 @@ CHITCHAT_FALLBACK = (
 )
 
 
-def chitchat_answer(question: str, *, client: OpenAI, model: str, max_tokens: int = 200) -> str:
+def chitchat_answer(question: str, *, gateway: ChatGateway, max_tokens: int = 200) -> str:
     try:
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=max_tokens,
-            messages=[
+        response = gateway.chat(
+            CHITCHAT_FEATURE,
+            CHITCHAT_CLASS,
+            [
                 {"role": "system", "content": CHITCHAT_SYSTEM},
                 {"role": "user", "content": question},
             ],
+            max_tokens=max_tokens,
         )
-        return (response.choices[0].message.content or "").strip() or CHITCHAT_FALLBACK
+        return text_of(response) or CHITCHAT_FALLBACK
     except Exception as exc:  # a failed greeting should never fail the request
         logger.warning("chitchat reply failed: %s", exc)
         return CHITCHAT_FALLBACK
