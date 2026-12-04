@@ -246,3 +246,41 @@ def test_job_failure_counts_as_a_failed_chunk_not_a_crash():
     )
     assert all(isinstance(r, ExtractionError) for r in results)
     assert len(client.requests) == 2  # a dead job is not retried by us: the gateway did
+
+
+# --- Cache keys from before the gateway switch -------------------------------------
+
+
+def _chunk(text: str, title: str = "Paper") -> dict:
+    return {"chunk_id": text[:8], "text": text, "title": title}
+
+
+def test_migrate_legacy_keys_copies_old_entries_once():
+    cache = FakeCache()
+    old, fresh = _chunk("extracted before the gateway"), _chunk("never extracted")
+    legacy = ChunkExtraction()
+    cache.store[cache_key(old["text"], "gpt-4o-mini", old["title"])] = legacy
+
+    assert extractor.migrate_legacy_keys([old, fresh], cache, "gpt-4o-mini", "bulk") == 1
+    assert cache.store[cache_key(old["text"], "bulk", old["title"])] is legacy
+    assert cache_key(fresh["text"], "bulk", fresh["title"]) not in cache.store
+    # Idempotent: nothing left to copy on the next run.
+    assert extractor.migrate_legacy_keys([old, fresh], cache, "gpt-4o-mini", "bulk") == 0
+
+
+def test_migrate_legacy_keys_keeps_existing_new_entries():
+    cache = FakeCache()
+    chunk = _chunk("both keys exist")
+    new = ChunkExtraction()
+    cache.store[cache_key(chunk["text"], "bulk", chunk["title"])] = new
+    cache.store[cache_key(chunk["text"], "gpt-4o-mini", chunk["title"])] = ChunkExtraction()
+
+    assert extractor.migrate_legacy_keys([chunk], cache, "gpt-4o-mini", "bulk") == 0
+    assert cache.store[cache_key(chunk["text"], "bulk", chunk["title"])] is new
+
+
+@pytest.mark.parametrize("legacy", ["", "bulk"])
+def test_migrate_legacy_keys_noop_without_a_distinct_legacy_model(legacy):
+    cache = FakeCache()
+    assert extractor.migrate_legacy_keys([_chunk("x")], cache, legacy, "bulk") == 0
+    assert cache.store == {}

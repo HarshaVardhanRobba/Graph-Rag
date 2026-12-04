@@ -31,6 +31,8 @@ from backend.app.ingest.extractor import (
     PostgresExtractionCache,
     cache_key,
     estimate_cost,
+    legacy_extract_model,
+    migrate_legacy_keys,
     extract_chunks,
 )
 from backend.app.ingest.fetch_arxiv import PAPERS_PATH, load_papers, save_papers
@@ -297,6 +299,10 @@ def ingest_papers(
     try:
         ensure_schema_sync(engine, settings.embedding_dim)
         cache = PostgresExtractionCache(engine)
+        # Extractions cached before the gateway switch are keyed by model name: reuse them.
+        migrated = migrate_legacy_keys(chunks, cache, legacy_extract_model(), EXTRACT_REQUEST_CLASS)
+        if migrated:
+            log(f"cache: {migrated} extractions moved from pre-gateway keys (not re-extracted)")
         keys = {
             chunk["chunk_id"]: cache_key(chunk["text"], EXTRACT_REQUEST_CLASS, chunk["title"])
             for chunk in chunks
@@ -356,6 +362,9 @@ def main() -> None:
 
     try:
         ensure_schema_sync(engine, settings.embedding_dim)  # 1E.0 step 1: safe every run
+        migrated = migrate_legacy_keys(chunks, cache, legacy_extract_model(), EXTRACT_REQUEST_CLASS)
+        if migrated:
+            print(f"cache: {migrated} extractions moved from pre-gateway keys (not re-extracted)")
 
         if args.verify:
             driver = open_neo4j()

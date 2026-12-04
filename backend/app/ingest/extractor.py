@@ -7,6 +7,7 @@ through the Postgres cache first. Calls are deferrable gateway jobs (class "bulk
 import hashlib
 import json
 import logging
+import os
 from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol
@@ -128,6 +129,51 @@ def cache_key(chunk_text: str, model: str, paper_title: str = "") -> str:
     """
     raw = f"{ONTOLOGY_VERSION}|{model}|{paper_title}|{chunk_text}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def legacy_extract_model() -> str:
+    """The model name cache keys used before extraction moved to the LLM gateway.
+
+    Until then `model` in cache_key was the real model (EXTRACT_MODEL, e.g. "gpt-4o-mini");
+    now it is the gateway request class ("bulk"). Empty when EXTRACT_MODEL is unset.
+    """
+    return os.getenv("EXTRACT_MODEL", "").strip()
+
+
+def migrate_legacy_keys(
+    chunks: list[dict],
+    cache: "ExtractionCache",
+    legacy_model: str,
+    request_class: str = "bulk",
+) -> int:
+    """Copy extractions cached under the pre-gateway key to the request-class key.
+
+    Without this, every chunk extracted before the switch looks uncached: it gets
+    extracted again (paid for twice) and can produce different entities, so the graph
+    changes on a re-run. Idempotent: chunks that already have a request-class key, or
+    no legacy entry, are skipped. Returns how many extractions were copied.
+    """
+    if not legacy_model or legacy_model == request_class:
+        return 0
+    pairs = {
+        cache_key(c["text"], request_class, c.get("title", "")): cache_key(
+            c["text"], legacy_model, c.get("title", "")
+        )
+        for c in chunks
+    }
+    have_new = cache.existing_keys(list(pairs))
+    todo = {new: old for new, old in pairs.items() if new not in have_new}
+    if not todo:
+        return 0
+    have_old = cache.existing_keys(list(todo.values()))
+    copied = 0
+    for new, old in todo.items():
+        if old in have_old:
+            extraction = cache.get(old)
+            if extraction is not None:
+                cache.put(new, legacy_model, extraction)
+                copied += 1
+    return copied
 
 
 class ExtractionCache(Protocol):
