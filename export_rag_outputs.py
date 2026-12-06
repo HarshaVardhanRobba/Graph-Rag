@@ -10,12 +10,16 @@ import sys
 import time
 from pathlib import Path
 
-from backend.app.query.graphrag import AnswerResult
+from backend.app.query.answer import GeneratedAnswer
 from backend.app.query.pipeline import QueryPipeline
 from backend.app.settings import get_settings
 
 _pipeline: QueryPipeline | None = None
-_results: dict[str, AnswerResult] = {}
+_answers: dict[str, str] = {}
+_last_context: list[str] = []  # Context.text of the latest answer call
+_last_repaired: list[bool] = []  # GeneratedAnswer.repaired of the latest answer call
+# Extra row fields per question, from the same pipeline call as its context and answer
+_extras: dict[str, dict] = {}
 
 
 def _get_pipeline() -> QueryPipeline:
@@ -23,19 +27,41 @@ def _get_pipeline() -> QueryPipeline:
     if _pipeline is None:
         _pipeline = QueryPipeline(get_settings())  # repo's own config and .env
         atexit.register(_pipeline.close)
+        real_generate = _pipeline._generate
+
+        def recording_generate(question, facts, passages) -> GeneratedAnswer:
+            # Same call as before; also keep the exact context text the answer LLM saw
+            # ("GRAPH FACTS:" block, then "PASSAGES:" with [chunk_id] labels) and whether
+            # the citation-repair second call ran.
+            generated = real_generate(question, facts, passages)
+            if generated.context is not None:
+                _last_context.append(generated.context.text)
+            _last_repaired.append(generated.repaired)
+            return generated
+
+        _pipeline._generate = recording_generate  # instance only; Project 1 code unchanged
     return _pipeline
 
 
 def retrieve(question: str) -> list[str]:
-    """Chunk texts placed in the answer prompt (AnswerResult.context_passages)."""
+    """The exact context text given to the answer LLM, as one element. Empty when no
+    answer call ran (chitchat, or retrieval found nothing)."""
+    _last_context.clear()
+    _last_repaired.clear()
     result = _get_pipeline().answer(question)
-    _results[question] = result
-    return [p["text"] for p in result.context_passages]
+    _answers[question] = result.answer
+    # The router's decision for this call: vector, graph or both; chitchat means no
+    # retrieval ran, saved as "none". Not available inside _generate, so read it here.
+    _extras[question] = {
+        "route": "none" if result.route == "chitchat" else result.route,
+        "repaired": any(_last_repaired),  # False when no answer call ran
+    }
+    return list(_last_context)
 
 
 def generate(question: str, chunks: list[str]) -> str:
-    """The answer generated from those same chunks, in the call retrieve() made."""
-    return _results.pop(question).answer
+    """The answer generated from that same context, in the call retrieve() made."""
+    return _answers.pop(question)
 
 
 def load_done(out: Path) -> set[str]:
@@ -81,6 +107,7 @@ def main() -> None:
                 "context": "\n\n---\n\n".join(chunks),
                 "answer": answer,
                 "bucket": q.get("bucket"),
+                **_extras.pop(question),  # route, repaired
             }
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             out.flush()  # saved immediately, so a crash loses nothing
