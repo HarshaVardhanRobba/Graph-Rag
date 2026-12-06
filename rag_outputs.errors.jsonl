@@ -1,0 +1,3 @@
+{"question": "What two training stages does MMRAG-RFT use for multi-modal RAG?", "error": "GatewayUnavailable(\"gateway 503: All providers degraded for class 'smart' (groq: failed: rate_limit, openai: breaker open, gemini: breaker open)\")"}
+{"question": "How does CommunityKG-RAG use knowledge graph community structures for fact-checking?", "error": "GatewayUnavailable(\"gateway 503: All providers degraded for class 'smart' (groq: failed: rate_limit, openai: breaker open, gemini: breaker open)\")"}
+{"question": "What two training stages does MMRAG-RFT use for multi-modal RAG?", "error": "GatewayUnavailable(\"gateway 503: All providers degraded for class 'smart' (groq: failed: rate_limit, openai: breaker open, gemini: breaker open)\")"}
