@@ -1,200 +1,436 @@
-# Graph RAG
+<div align="center">
 
-Question answering over arXiv papers using a knowledge graph (Neo4j) and vector search (Postgres + pgvector).
-An LLM extracts entities and relations from paper chunks; at query time a router picks vector search, graph search or both, and the answer cites its source chunks.
+<h1>Graph RAG</h1>
 
-Companion projects:
+<p><strong>Ask about research papers. Get answers that follow the connections between them.</strong></p>
 
-- [Self-Healing LLM Gateway](https://github.com/HarshaVardhanRobba/Self-healing-LLM-gateway): every LLM chat call in this repo goes through it.
-- [Multi-Agent Research Assistant](https://github.com/HarshaVardhanRobba/Multi-agent-research-assistance)
+<p>A knowledge graph and a vector index built from the same arXiv chunks, a router that picks between them, and an answer whose every citation is checked.</p>
 
-## Results
+<p>
+  <a href="#overview">Overview</a> ·
+  <a href="#the-problem">Problem</a> ·
+  <a href="#how-it-solves-it">Solution</a> ·
+  <a href="#before-and-after">Before and after</a> ·
+  <a href="#setup-info">Setup</a> ·
+  <a href="#learn-more">Docs</a>
+</p>
 
-<!-- TODO: add evaluation numbers (answer quality, citation accuracy, latency) once measured. Do not estimate. -->
+<p>
+  <a href="docs/RESULTS.md"><strong>Results</strong></a> ·
+  <a href="docs/ARCHITECTURE.md"><strong>Architecture</strong></a> ·
+  <a href="docs/SETUP.md"><strong>Setup</strong></a> ·
+  <a href="docs/API.md"><strong>API</strong></a> ·
+  <a href="docs/TESTING.md"><strong>Testing</strong></a> ·
+  <a href="docs/ECOSYSTEM.md"><strong>Connected projects</strong></a>
+</p>
 
-End-to-end gateway outage test (`scripts/e2e_ingest.py` in the gateway repo):
+<p>
+  <img alt="Python 3.13" src="https://img.shields.io/badge/Python-3.13-3776AB"/>
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-API-009688"/>
+  <img alt="Neo4j" src="https://img.shields.io/badge/Neo4j-graph-4581C3"/>
+  <img alt="Postgres + pgvector" src="https://img.shields.io/badge/Postgres-pgvector-336791"/>
+  <img alt="Streamlit" src="https://img.shields.io/badge/Streamlit-UI-FF4B4B"/>
+  <img alt="Tests" src="https://img.shields.io/badge/tests-146%20passed-34D058"/>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"/></a>
+</p>
+
+</div>
+
+> **In one line:** a router reads your question and sends it to graph search, vector search or both; the facts and
+> passages found go to the answering model, and every citation in its answer is checked against what it was shown.
+
+> **Demo video coming soon:** a short walkthrough from a multi-hop question to a cited answer and its graph.
+
+<!-- [![Demo](docs/screenshots/demo-thumbnail.png)](https://www.youtube.com/watch?v=VIDEO_ID) -->
+
+---
+
+## Overview
+
+**Graph RAG** answers questions about a collection of arXiv papers (by default, papers on retrieval-augmented
+generation). Plain retrieval-augmented generation (RAG) finds the text passages that look most like your question and
+hands them to a model. That works when one passage holds the answer. It breaks when the answer is spread across
+papers: "which methods improve on a method that was evaluated on HotpotQA?" needs several hops, and no single passage
+says it. This project also turns the papers into a **knowledge graph** of methods, datasets, tasks, metrics, papers
+and authors, so those hops can be followed directly.
+
+It is built around three ideas:
+
+| Idea | Why it matters |
+|---|---|
+| **One chunk id, two stores** | every graph fact points back to the chunk ids it was extracted from, and the same chunks are embedded in pgvector, so graph answers and vector answers cite the same evidence |
+| **A query router** | each question goes to the search that fits it: graph, vector, both, or no search for small talk |
+| **Checked citations** | the answer may cite only passages that were actually in its prompt; anything else is repaired once, then removed and flagged |
+
+Every chat model call goes through a
+[self-healing LLM gateway](https://github.com/HarshaVardhanRobba/Self-healing-LLM-gateway), so ingestion and answers
+keep working when a model provider goes down.
+
+### Highlights
+
+<table>
+  <tr>
+    <td width="50%"><strong>Multi-hop by design</strong><br />8 graph query templates follow improvement chains, method-dataset links and shared benchmarks across papers.</td>
+    <td width="50%"><strong>Safe graph queries</strong><br />The model picks a template and names the entities; it never writes Cypher. Labels are checked and hops are capped at 3.</td>
+  </tr>
+  <tr>
+    <td><strong>One entity, one node</strong><br />Entity resolution merges "BERT", "bert" and "BERT-base" style variants, with a judge model for borderline and acronym pairs.</td>
+    <td><strong>Checked citations</strong><br />Only passages in the prompt are citable. A failed check gets one repair; whatever is still invalid is stripped and flagged.</td>
+  </tr>
+  <tr>
+    <td><strong>Never a flat refusal</strong><br />When the papers do not cover a question, the answer says so and answers the closest question they do cover.</td>
+    <td><strong>Free re-ingestion</strong><br />Extractions are cached and every write is a MERGE or upsert. Re-running an ingest extracted <strong>0</strong> chunks and left every node count unchanged.</td>
+  </tr>
+  <tr>
+    <td><strong>Outage-proof ingestion</strong><br />With every model provider broken for <strong>90 s</strong>, all <strong>5</strong> extraction jobs queued and drained after recovery.</td>
+    <td><strong>Tested and measurable</strong><br /><strong>146</strong> offline tests. Answers export with their exact prompt context for an LLM judge.</td>
+  </tr>
+</table>
+
+---
+
+## The problem
+
+Plain vector RAG over research papers looks fine on simple questions and fails quietly on the interesting ones:
+
+| Problem | What actually happens |
+|---|---|
+| **Vector search misses multi-hop questions** | "Which methods improve on X, and what were they evaluated on?" needs facts from several papers. Similarity search returns passages that mention X and stops there. |
+| **The same entity is spread across disconnected nodes** | Extracted names vary: "RAG", "Retrieval-Augmented Generation", "retrieval augmented generation". Each becomes its own node, so the graph's connections break. |
+| **Model-written Cypher is unsafe and not reproducible** | Letting the model write graph queries means any query can run, and the same question can produce a different query each time. |
+| **Invented citations** | Told to cite only its sources, the model still cites ids it never saw, or attaches a real id to a claim that id does not support. |
+| **Re-ingestion is expensive** | Every extraction is a paid model call. Without caching and idempotent writes, re-running an ingest pays again and duplicates nodes. |
+
+> **Image coming soon:** a multi-hop question that plain vector search answers wrongly.
+
+<!-- ![The problem](docs/screenshots/problem.png) -->
+
+---
+
+## How it solves it
+
+Two pipelines share one set of chunk ids. Ingestion builds the graph and the vector index; the query pipeline uses
+both.
+
+```mermaid
+flowchart LR
+    subgraph Ingest
+        A[Fetch arXiv papers] --> B[Chunk]
+        B --> C[Extract entities and relations<br/>through the gateway]
+        C --> D[Resolve entities]
+        D --> E[(Neo4j graph)]
+        D --> F[(Postgres + pgvector)]
+    end
+    subgraph Query
+        Q[Question] --> R[Router]
+        R -- graph --> G[Graph search<br/>query templates]
+        R -- vector --> V[Vector search]
+        R -- both --> G & V
+        G & V --> AN[Answer]
+        AN --> CC[Citation check<br/>and one repair]
+        CC --> OUT[Cited answer]
+    end
+    E -.-> G
+    F -.-> V
+```
+
+| Step | What it does | Code |
+|---|---|---|
+| 1. Fetch | Downloads arXiv papers (title, authors, date, abstract) for a search query | `ingest/fetch_arxiv.py` |
+| 2. Chunk | Splits each paper into chunks of up to 1000 characters with ids like `2405.13002:0` | `ingest/chunking.py` |
+| 3. Extract | A model extracts entities and relations per chunk, validated against a fixed ontology and cached | `ingest/extractor.py`, `ontology.py` |
+| 4. Resolve | Merges name variants of the same entity into one node | `ingest/resolve.py` |
+| 5. Load | Writes Neo4j with MERGE and upserts chunk and entity vectors into pgvector | `ingest/graph_writer.py`, `vector_writer.py` |
+| 6. Route | Picks `graph`, `vector`, `both` or `chitchat`; below 0.6 confidence it uses `both` | `query/router.py` |
+| 7. Retrieve | Graph: a template plus linked entities, with a fallback. Vector: nearest chunks by cosine similarity | `query/graph_search.py`, `vector_search.py` |
+| 8. Answer | Builds the context (graph facts, then passages) and generates a cited answer | `query/answer.py` |
+| 9. Check | Every citation must be a passage in the prompt; one repair, then invalid ids are stripped | `query/answer.py` |
+
+And the fix for each problem:
+
+| Problem | How this project solves it |
+|---|---|
+| Vector search misses multi-hop questions | **Graph search.** The graph follows `IMPROVES_ON`, `EVALUATED_ON`, `ADDRESSES` and other relations across papers. The router sends multi-hop questions there, and `both` combines the graph with vector passages. |
+| The same entity spread across nodes | **Ontology plus entity resolution.** Extraction is limited to 4 entity types and 8 model-extracted relation types, each with fixed endpoints. Names are then merged by normalised name, embedding similarity (0.95 or higher), or a judge model for borderline (0.80 to 0.95) and acronym pairs. |
+| Model-written Cypher | **Parameterised query templates.** The model chooses one of 8 templates and names the entities. Code links those names to node ids, checks labels against the ontology, caps hops at 1 to 3, and runs a fixed query with parameters. |
+| Invented citations | **Citation check and repair.** Only passages whose text is in the prompt are citable, and graph facts show only those ids. A failed check gets one repair call; anything still invalid is stripped and `citations_ok` is set to false. |
+| Expensive re-ingestion | **Cache, MERGE and idempotency keys.** Extractions are cached by ontology version, request class, paper title and chunk text. Graph writes are MERGEs, vector writes are upserts, and each gateway job carries one `Idempotency-Key` per chunk. |
+| Out-of-scope questions | **Redirect, never refuse.** The answer says the papers do not cover it and answers the closest question they do cover, with citations. |
+
+> **Image coming soon:** the ingest and query pipelines with Neo4j, pgvector and the gateway.
+
+<!-- ![How it works](docs/screenshots/how-it-works.png) -->
+
+Full diagrams, design decisions and what did not work: [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Before and after
+
+Graph RAG compared with plain vector RAG on the same papers, by question type.
+
+> **Not measured yet.** Every cell below is a placeholder. The comparison needs a labelled question set and the
+> LLM judge; no number here will be estimated.
+
+| Question type | Plain vector RAG | Graph RAG |
+|---|---|---|
+| Single-hop (one fact, one paper) | _coming soon_ | _coming soon_ |
+| Two-hop (for example, methods that improve on X) | _coming soon_ | _coming soon_ |
+| Three-hop (for example, datasets used by methods that improve on X) | _coming soon_ | _coming soon_ |
+| Aggregation (for example, datasets two methods share) | _coming soon_ | _coming soon_ |
+| Out-of-scope | _coming soon_ | _coming soon_ |
+| Latency per query | _coming soon_ | _coming soon_ |
+| Cost per query | _coming soon_ | _coming soon_ |
+| One-time ingest cost | none beyond embeddings | _coming soon_ |
+
+Every question already writes its route, latency and gateway cost to the `routing_log` table, so the latency and
+cost rows can be filled from real queries. What is measured today: [RESULTS.md](docs/RESULTS.md).
+
+---
+
+## Results and screenshots
+
+**Measured: ingestion through a full provider outage** (`scripts/e2e_ingest.py` in the gateway repo):
 
 | Check | Result |
 |---|---|
-| Every provider broken for 90 s at the start of an ingest | 5 extraction jobs queued (queue depth 5) and drained after recovery |
+| Every model provider broken for 90 s at the start of an ingest | 5 extraction jobs queued (queue depth 5) and drained after recovery |
 | Chunks extracted | 5 of 5 |
-| Same ingest re-run | 0 chunks extracted (all cached) |
-| Node counts before and after the re-run | Identical |
+| Same ingest run again | 0 chunks extracted (all cached) |
+| Node counts before and after the re-run | identical |
 | Nodes sharing an id | 0 |
-| Gateway jobs per Idempotency-Key | 1 (9 jobs, 9 keys) |
+| Gateway jobs per `Idempotency-Key` | 1 (9 jobs, 9 keys) |
 
-## Setup
+> **Charts and screenshots coming soon.** The numbers above come from a measured run; the images are not made yet.
 
-Prerequisites:
+| Answer with citations | Graph view | Ingest job log |
+|:---:|:---:|:---:|
+| _Streamlit chat with checked citations_ | _facts around an entity_ | _a `POST /ingest` job, step by step_ |
 
-- Docker with Docker Compose
-- [uv](https://docs.astral.sh/uv/)
-- Python 3.13 (`.python-version` pins 3.13.18)
-- The [LLM gateway](https://github.com/HarshaVardhanRobba/Self-healing-LLM-gateway) running on the `llm-net` Docker network, with a key for the `graph-rag` tenant
-- An OpenAI API key (embeddings only)
+<!-- | ![Answer with citations](docs/screenshots/ui-answer.png) | ![Graph view](docs/screenshots/graph-view.png) | ![Ingest job log](docs/screenshots/ingest-job.png) | -->
+
+| Accuracy by hop count | Latency per query | Cost per query |
+|:---:|:---:|:---:|
+| _graph vs vector, by question type_ | _per route_ | _per route, from the gateway_ |
+
+<!-- | ![Accuracy by hop count](docs/screenshots/chart-accuracy-by-hop.png) | ![Latency per query](docs/screenshots/chart-latency.png) | ![Cost per query](docs/screenshots/chart-cost.png) | -->
+
+---
+
+## Part of a connected system
+
+This is one of four projects that work together. Each has its own repo and is useful on its own.
+
+| Project | What it does | How it connects here |
+|---|---|---|
+| [Self-Healing LLM Gateway](https://github.com/HarshaVardhanRobba/Self-healing-LLM-gateway) | Routes AI calls across providers, trips circuit breakers, fails over, tracks cost | every chat call in this repo goes through it: extraction, entity judging, routing, planning and answers |
+| [Multi-Agent Research Assistant](https://github.com/HarshaVardhanRobba/Multi-agent-research-assistance) | Researches any question on the live web and writes a cited report | calls this project's `POST /ask` as an optional second evidence source; one cited answer becomes one finding |
+| [LLM-as-judge](https://github.com/HarshaVardhanRobba/LLM-as-judge) | Scores AI answers against a rubric, calibrated against human labels (in progress) | scores this project's exported answers (`rag_outputs_and_errors/rag_outputs*.jsonl`, checked by `scripts/validate_export.py`) |
+
+How they fit together: [ECOSYSTEM.md](docs/ECOSYSTEM.md).
+
+---
+
+## Setup info
+
+### Prerequisites
+
+| | Windows | Linux | macOS |
+|---|---|---|---|
+| **Docker** | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | [Docker Engine](https://docs.docker.com/engine/install/) + Compose plugin | [Docker Desktop](https://www.docker.com/products/docker-desktop/) |
+| **uv** (installs Python 3.13 for you) | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` or `brew install uv` |
+
+You also need an OpenAI API key (used for embeddings only), and the
+[LLM gateway](https://github.com/HarshaVardhanRobba/Self-healing-LLM-gateway) running with a key for the `graph-rag`
+tenant. The gateway holds the chat model provider keys; this project never sees them.
+
+### 1. Clone
 
 ```bash
-cp .env.example .env          # then fill in the values below
-uv sync
-docker network create llm-net # once; shared with the LLM gateway
-docker compose up -d
+git clone https://github.com/HarshaVardhanRobba/Graph-Rag.git
+cd Graph-Rag
+uv sync                              # creates .venv with Python 3.13 and every dependency
 ```
 
-Required in `.env`: `OPENAI_API_KEY`, `GATEWAY_KEY`, `POSTGRES_PASSWORD`, `NEO4J_PASSWORD`, plus `POSTGRES_URL` and `NEO4J_URI` for running the loader from the host. See [Configuration](#configuration) for all variables.
+### 2. Set the environment
 
-Ingest papers from the host (project root, Docker running):
+```bash
+cp .env.example .env                 # Linux and macOS
+Copy-Item .env.example .env          # Windows (PowerShell)
+```
+
+Then fill in these values in `.env`:
+
+| Variable | Value |
+|---|---|
+| `OPENAI_API_KEY` | your OpenAI key, used for embeddings only |
+| `GATEWAY_KEY` | your `graph-rag` key from the LLM gateway |
+| `POSTGRES_PASSWORD` | any password; the Postgres container is created with it |
+| `NEO4J_PASSWORD` | any password of 8+ characters; the Neo4j container is created with it |
+| `API_KEY` | optional: when set, every endpoint except `/` and `/health` needs it as `X-API-Key` |
+
+### 3. Start it
+
+Same on every OS:
+
+```bash
+docker network create llm-net        # first time only; lets the backend reach the gateway
+docker compose up -d                 # Postgres, Neo4j, the API on 127.0.0.1:8002, the UI on 127.0.0.1:8501
+```
+
+### 4. Ingest papers
+
+Same on every OS, from the project root:
 
 ```bash
 uv run python -m backend.app.ingest.fetch_arxiv --max 25   # fetch papers and chunk them into data/
-uv run python -m backend.app.ingest.loader --dry-run       # cost estimate only
-uv run python -m backend.app.ingest.loader                 # extraction (cached)
-uv run python -m backend.app.ingest.loader --resolve       # entity resolution only
-uv run python -m backend.app.ingest.loader --load          # resolve, then write Neo4j and Postgres
-uv run python -m backend.app.ingest.loader --verify        # cross-store checks
-uv run python -m backend.app.ingest.loader --load --reset  # empty both stores, then rebuild
+uv run python -m backend.app.ingest.loader --dry-run       # cost estimate only, no model calls
+uv run python -m backend.app.ingest.loader --load          # extract (cached), resolve, write both stores
+uv run python -m backend.app.ingest.loader --verify        # cross-store checks; exits 1 on failure
 ```
 
-`--max-chunks N` limits any step to the first N chunks; `-v` turns on INFO logging. `fetch_arxiv` also takes `--query` (defaults to `ARXIV_QUERY`).
+<details>
+<summary>Every ingest command, and ingesting through the API</summary>
 
-Then open the UI at http://127.0.0.1:8501 or the API docs at http://127.0.0.1:8002/docs.
+```bash
+uv run python -m backend.app.ingest.fetch_arxiv --query 'abs:"knowledge graph"' --max 10
+uv run python -m backend.app.ingest.loader                 # extraction only (cached)
+uv run python -m backend.app.ingest.loader --resolve       # entity resolution only
+uv run python -m backend.app.ingest.loader --load --reset  # empty both stores, then rebuild
+uv run python -m backend.app.ingest.loader --max-chunks 5  # limit any step to the first 5 chunks
+```
 
-## Screenshots
+`-v` turns on INFO logging. `fetch_arxiv --query` defaults to `ARXIV_QUERY`, and `--max` to `ARXIV_MAX_RESULTS`.
 
-<!-- Remove this comment wrapper once the PNGs exist in docs/screenshots/.
+Or start an ingest job through the API, then poll it (add `X-API-Key` if you set `API_KEY`):
 
-![Streamlit UI answering a question with citations](docs/screenshots/ui-answer.png)
-![Graph view](docs/screenshots/graph-view.png)
-![Ingest job log](docs/screenshots/ingest-job.png)
+Linux and macOS:
 
--->
+```bash
+curl -X POST http://127.0.0.1:8002/ingest -H "Content-Type: application/json" \
+  -d '{"query": "abs:\"knowledge graph\"", "max_papers": 5, "max_chunks": 20}'
+curl http://127.0.0.1:8002/ingest/<job_id>
+```
 
-## Deployment
+Windows (PowerShell):
 
-Local Docker Compose only. All ports bind to 127.0.0.1.
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8002/ingest -ContentType "application/json" `
+  -Body '{"query": "abs:\"knowledge graph\"", "max_papers": 5, "max_chunks": 20}'
+Invoke-RestMethod http://127.0.0.1:8002/ingest/<job_id>
+```
 
-| Service | Image / build | Host port | Networks |
-|---|---|---|---|
-| `postgres` | `pgvector/pgvector:pg16` | 127.0.0.1:5432 (`POSTGRES_PORT`) | graph-rag-network |
-| `neo4j` | `neo4j:5.26` | 127.0.0.1:7474 (browser), 127.0.0.1:7687 (Bolt) | graph-rag-network |
-| `backend` | `backend/Dockerfile` (FastAPI, Uvicorn) | 127.0.0.1:8002 -> container 8000 | graph-rag-network, `llm-net` (external) |
-| `frontend` | `docker/frontend.Dockerfile` (Streamlit) | 127.0.0.1:8501 | graph-rag-network |
+</details>
 
-The backend uses host port 8002 because the LLM gateway uses 8000. Only the backend joins `llm-net`; inside Docker it reaches the gateway at `http://gateway:8000/v1` (set in `docker-compose.yml`, overriding `.env`). Compose also overrides the database addresses with the service names `postgres` and `neo4j`.
+### 5. Ask a question
 
-| Topic | Details |
+Open **http://127.0.0.1:8501** and type a question in the chat, or ask from the terminal:
+
+```bash
+uv run python -m backend.app.query.ask "Which methods improve on RAG?" -v
+```
+
+<details>
+<summary>Or call the API</summary>
+
+Linux and macOS:
+
+```bash
+curl -X POST http://127.0.0.1:8002/ask -H "Content-Type: application/json" \
+  -d '{"question": "Which datasets was GFM-RAG evaluated on?", "top_k": 5, "hops": 2}'
+```
+
+Windows (PowerShell's `curl` is a different command, so use `Invoke-RestMethod`):
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8002/ask -ContentType "application/json" `
+  -Body '{"question": "Which datasets was GFM-RAG evaluated on?", "top_k": 5, "hops": 2}'
+```
+
+If you set `API_KEY`, add `-H "X-API-Key: <key>"` (curl) or `-Headers @{ "X-API-Key" = "<key>" }` (PowerShell).
+Every endpoint and response field is listed in [API.md](docs/API.md).
+
+</details>
+
+### 6. Run the tests (optional)
+
+The tests run offline: the gateway and both databases are faked. No keys or Docker needed.
+
+```bash
+uv run pytest
+```
+
+Every setting, the Docker services and deployment notes: [SETUP.md](docs/SETUP.md).
+
+---
+
+## Project structure
+
+```text
+.
+├── backend/
+│   ├── app/
+│   │   ├── main.py              # FastAPI app setup
+│   │   ├── settings.py          # every setting, loaded from .env
+│   │   ├── gateway_client.py    # LLM gateway client: chat calls and ingestion jobs
+│   │   ├── embeddings.py        # OpenAI embeddings
+│   │   ├── ontology.py          # allowed node and relation types, extraction schema
+│   │   ├── api/                 # endpoints, request and response models, ingest job store
+│   │   ├── database/            # Postgres schema: chunks, vectors, extraction cache, routing log
+│   │   ├── ingest/              # fetch, chunk, extract, resolve, load and verify
+│   │   └── query/               # router, vector and graph search, answer and citation check
+│   ├── tests/                   # offline pytest suite with fakes
+│   └── Dockerfile               # backend image
+├── frontend/                    # Streamlit UI and its API client
+├── docker/                      # frontend image and the pgvector init script
+├── scripts/
+│   └── validate_export.py       # read-only checks on an exported answers file
+├── export_rag_outputs.py        # exports question, exact context and answer rows for the LLM judge
+├── questions.jsonl              # sample questions for the export
+├── rag_outputs_and_errors/      # exported answers and their error logs
+├── docs/                        # results, architecture, setup, API, testing, connected projects
+├── docker-compose.yml           # Postgres, Neo4j, backend and frontend
+└── pyproject.toml               # dependencies and tool settings
+```
+
+---
+
+## Learn more
+
+| Document | What is in it |
 |---|---|
-| Volumes | `graph-rag-postgres-data` (Postgres data), `graph-rag-neo4j-data` (Neo4j data), `./data` mounted at `/app/data` in the backend (papers and chunks JSONL, shared with the loader CLI) |
-| Healthchecks | postgres: `pg_isready`; neo4j: HTTP on 7474; backend: `GET /health`; frontend: `/_stcore/health` |
-| Start order | backend waits for healthy postgres and neo4j; frontend waits for a healthy backend |
-| Restart policy | `unless-stopped` on all four services |
-| `.env` changes | `docker compose up -d --force-recreate backend` |
-| Code changes | `docker compose up -d --build` |
+| [Results](docs/RESULTS.md) | the outage ingest run, the export runs, test counts, what is not measured |
+| [Architecture](docs/ARCHITECTURE.md) | system diagram, ingest and query flows, graph templates, gateway calls, design decisions, what did not work |
+| [Setup and deployment](docs/SETUP.md) | install per OS, ingest commands, Docker Compose services, every configuration variable |
+| [API and code map](docs/API.md) | endpoints, the `POST /ask` response, what each file does |
+| [Testing](docs/TESTING.md) | the offline suite, cross-store verification, export validation, the outage test |
+| [Connected projects](docs/ECOSYSTEM.md) | the gateway, the research assistant and LLM-as-judge, and how they fit together |
 
-## Testing
+## Tech stack
 
-| Command | What it checks |
+| Layer | Technology |
 |---|---|
-| `uv run pytest` | 146 unit and API tests in `backend/tests` (fakes for the gateway and stores; no Docker needed) |
-| `uv run python -m backend.app.ingest.loader --verify` | Cross-store checks between Neo4j and Postgres on the loaded data; exits 1 on failure |
-| `scripts/e2e_ingest.py` in the gateway repo | End-to-end outage test: ingest through the gateway while providers are broken (see [Results](#results)) |
+| Knowledge graph | Neo4j 5.26 |
+| Vector search | Postgres 16 with pgvector (HNSW, cosine) |
+| Chat model calls | the self-healing LLM gateway (OpenAI-compatible), request classes `fast`, `smart` and `bulk` |
+| Embeddings | OpenAI embeddings API |
+| Paper source | arXiv API |
+| API | FastAPI with Uvicorn |
+| Web UI | Streamlit |
+| Validation and settings | Pydantic, pydantic-settings |
+| Packaging | uv |
 
-## Documentation
+## Inspiration
 
-### API
+I wanted to do research for myself, but kept running into hurdles along the way. So I set out to build something
+that would help. I searched the internet, read research papers and worked through YouTube tutorials, and found the
+approach this project is built on: turning papers into a knowledge graph and using it together with vector search,
+so an answer can follow the connections between papers instead of stopping at the closest passage.
 
-Base URL: http://127.0.0.1:8002. When `API_KEY` is set, every endpoint except `GET /` and `GET /health` requires the header `X-API-Key`; a missing or wrong key returns 401. Interactive docs at `/docs`.
+## Contributing and license
 
-| Method | Path | Parameters | Returns |
-|---|---|---|---|
-| GET | `/` | | Status message |
-| GET | `/health` | | `status`, `checks` (neo4j, postgres), `nodes`, `chunks`; 503 when degraded |
-| GET | `/stats` | | Node counts by label, relationship counts, row counts (chunks, entity vectors, logged questions) |
-| GET | `/search` | `q` (2-500 chars), `target` = `chunks` \| `entities`, `label` (entities only), `top_k` (1-20, default 5) | Ranked chunks or entities with scores |
-| GET | `/graph/{node_id}` | `label` (required, ontology label), `hops` (1-3, default 1) | Facts around the node; 404 if none |
-| GET | `/entity/{name}` | | Best match (exact name or alias, else nearest embedding), its properties and degree, two alternatives |
-| POST | `/ask` | Body: `question` (2-1000 chars), `top_k` (1-20, default 5), `hops` (1-3, default 2), `verbose` (bool) | See below; 503 with `Retry-After` when the gateway is unavailable |
-| POST | `/ingest` | Body: `query` (arXiv query, 2-300 chars), `max_papers` (1-25, default 5), `max_chunks` (1-100, optional) | 202 with a job; 409 if a job is already running |
-| GET | `/ingest/{job_id}` | | Job `status` (`queued`, `fetching`, `ingesting`, `done`, `failed`), `log`, `result`, `error`; 404 if unknown (jobs reset on restart) |
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Released under the [MIT License](LICENSE).
 
-`POST /ask` response fields:
-
-| Field | Meaning |
-|---|---|
-| `answer` | Generated answer with chunk citations |
-| `route`, `confidence`, `route_overridden` | Router decision: `chitchat`, `vector`, `graph` or `both` |
-| `template`, `fallback_reason` | Graph query template used, and why it fell back if it did |
-| `citations`, `citations_ok`, `repaired` | Cited chunk ids, whether they check out, whether the answer was repaired once |
-| `redirected` | The papers did not cover the question; the answer points to one they do |
-| `facts` | Graph facts: `src`, `src_label`, `rel`, `dst`, `dst_label`, up to 3 evidence chunk ids |
-| `passages` | Every passage the model saw: `chunk_id`, `doc_id`, `text` (first 300 chars), `score`, `source` (`vector` or `graph`) |
-| `latency_ms` | Time per pipeline step |
-
-### Configuration
-
-From `.env.example`:
-
-| Variable | Default in example | Purpose |
-|---|---|---|
-| `APP_ENV`, `APP_NAME`, `LOG_LEVEL` | `development`, `graph-rag`, `INFO` | Application settings |
-| `OPENAI_API_KEY` | | Embeddings only |
-| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-large` | Embedding model |
-| `EMBEDDING_DIM` | not in example; defaults to `1536` | Vector size requested from the embedding model; must match the pgvector columns |
-| `GATEWAY_URL` | `http://localhost:8000/v1` | LLM gateway; Compose overrides it with `http://gateway:8000/v1` |
-| `GATEWAY_KEY` | | The gateway's key for the `graph-rag` tenant |
-| `POSTGRES_URL` | | Host-side connection string, e.g. `postgresql://graph_rag_user:<password>@localhost:5432/graph_rag` |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | `graph_rag`, `graph_rag_user` | Used by the Postgres container and the backend |
-| `POSTGRES_PORT` | `5432` | Host port for Postgres |
-| `NEO4J_URI` | | Host-side Bolt URI, e.g. `bolt://localhost:7687` |
-| `NEO4J_USERNAME`, `NEO4J_PASSWORD` | `neo4j` | Neo4j credentials |
-| `API_HOST`, `API_PORT` | `127.0.0.1`, `8002` | API address when run on the host |
-| `API_KEY` | | Optional; when set, clients send it as `X-API-Key` |
-| `ARXIV_QUERY` | `abs:"retrieval augmented generation"` | Default arXiv query for `fetch_arxiv` |
-| `ARXIV_MAX_RESULTS` | `25` | Default paper count for `fetch_arxiv` |
-| `MIN_EXTRACT_CONF` | `0.5` | Minimum confidence for extracted entities and relations |
-| `EXTRACT_PRICE_IN_PER_MTOK`, `EXTRACT_PRICE_OUT_PER_MTOK` | `2.00`, `10.00` | Prices used by `--dry-run` for the cost estimate |
-| `EXTRACT_FALLBACK_CLASS` | | Optional request class for re-extracting hard chunks (e.g. `smart`); unset = no escalation |
-| `RESOLVE_JUDGE_CLASS` | | Optional request class for the entity-resolution judge; unset = judge off |
-
-### LLM calls
-
-All chat calls go through the LLM gateway (`GATEWAY_URL`, authenticated with `GATEWAY_KEY`). The gateway picks the model per request class. Embeddings call OpenAI directly (`OPENAI_EMBEDDING_MODEL`).
-
-| `X-Feature` | Request class | Used for |
-|---|---|---|
-| `kg-extraction` | `bulk` | Entity and relation extraction, sent as gateway jobs with one `Idempotency-Key` per chunk |
-| `entity-resolution` | `RESOLVE_JUDGE_CLASS` | Judge for uncertain entity merges |
-| `query-router` | `fast` | Choosing the route for a question |
-| `chitchat` | `fast` | Replies to non-research messages |
-| `graph-plan` | `fast` | Choosing a graph query template |
-| `answer` | `smart` | The answer and its one repair |
-
-Extractions are cached in Postgres (`extraction_cache`), keyed by ontology version, request class, paper title and chunk text. Re-running an ingest costs nothing for cached chunks. `migrate_legacy_keys` reuses extractions cached before the gateway switch, which were keyed by model name.
-
-### Ingestion pipeline
-
-| Step | Code | Output |
-|---|---|---|
-| 1. Fetch arXiv papers | `ingest/fetch_arxiv.py` | `data/papers.jsonl` |
-| 2. Chunk | `ingest/chunking.py` | `data/chunks.jsonl` |
-| 3. Extract entities and relations | `ingest/extractor.py` | `extraction_cache` table |
-| 4. Resolve duplicate entities | `ingest/resolve.py` | `data/merges.jsonl` |
-| 5. Load Neo4j and Postgres | `ingest/graph_rows.py`, `graph_writer.py`, `vector_writer.py` | Graph nodes and relations; chunk and entity vectors |
-| 6. Verify | `ingest/verify.py` | Cross-store check report |
-
-The CLI runs these through `ingest/loader.py`; `POST /ingest` runs steps 1-5 in a background job.
-
-### Code map
-
-| Path | Contents |
-|---|---|
-| `backend/app/main.py` | FastAPI app setup |
-| `backend/app/settings.py` | Settings loaded from `.env` |
-| `backend/app/gateway_client.py` | LLM gateway client: chat completions and jobs |
-| `backend/app/embeddings.py` | OpenAI embeddings |
-| `backend/app/ontology.py` | Node and relation types, extraction schema, ontology version |
-| `backend/app/api/` | `routes.py` (endpoints), `models.py` (request and response models), `jobs.py` (ingest job store) |
-| `backend/app/database/schema.py` | Postgres schema (chunks, vectors, extraction cache, routing log) |
-| `backend/app/ingest/` | Ingestion pipeline (see above) |
-| `backend/app/query/` | `router.py` (route choice), `vector_search.py`, `graph_search.py` and `graph_store.py` (graph templates and Neo4j access), `graphrag.py` and `pipeline.py` (orchestration), `answer.py` (answer and citation check), `ask.py` (terminal CLI: `uv run python -m backend.app.query.ask "question" -v`) |
-| `frontend/app.py` | Streamlit UI; `frontend/services/backend_client.py` calls the API |
-| `backend/tests/` | Pytest suite with fakes in `fakes.py` |
+<div align="center">
+<sub>Built with Neo4j, Postgres and pgvector, FastAPI and Streamlit.</sub>
+</div>
