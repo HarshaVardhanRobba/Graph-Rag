@@ -1,0 +1,5 @@
+{"question": "What is GFM-RAG and how does it use a graph foundation model for retrieval?", "bucket": "easy"}
+{"question": "What does DuetRAG propose to improve retrieval-augmented generation?", "bucket": "easy"}
+{"question": "How does text chunk size affect retrieval-augmented generation performance?", "bucket": "easy"}
+{"question": "What two training stages does MMRAG-RFT use for multi-modal RAG?", "bucket": "easy"}
+{"question": "How does CommunityKG-RAG use knowledge graph community structures for fact-checking?", "bucket": "easy"}
